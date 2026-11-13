@@ -359,6 +359,7 @@ struct UiState {
     authored_paths: BTreeSet<String>,
     custom_templates: BTreeMap<String, Arc<Vec<u8>>>,
     custom_draft: CustomDraft,
+    custom_search_query: String,
     rule_undo: Option<RuleUndo>,
     /// Full-project undo history. `firmware` is a read-only index and is never
     /// mutated by edits, so it is deliberately excluded from every snapshot.
@@ -469,6 +470,7 @@ impl Default for UiState {
             authored_paths: BTreeSet::new(),
             custom_templates: BTreeMap::new(),
             custom_draft: CustomDraft::default(),
+            custom_search_query: String::new(),
             rule_undo: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -535,6 +537,7 @@ struct UiSnapshot {
     custom_rules: Vec<RuleSnapshot>,
     unmapped_assets: Vec<(String, usize)>,
     custom_draft: CustomDraft,
+    custom_search_query: String,
     can_undo_rule: bool,
     can_undo: bool,
     can_redo: bool,
@@ -812,6 +815,7 @@ fn snapshot(state: &mut UiState) -> UiSnapshot {
             .map(|(path, bytes)| (path.clone(), bytes.len()))
             .collect(),
         custom_draft: state.custom_draft.clone(),
+        custom_search_query: state.custom_search_query.clone(),
         can_undo_rule: state.rule_undo.is_some(),
         can_undo: !state.undo_stack.is_empty(),
         can_redo: !state.redo_stack.is_empty(),
@@ -929,6 +933,12 @@ pub async fn ui_event_processor(event: ui::Event, event_id: &str, event_payload:
         {
             apply_search();
         }
+        ui::Event::KeyDown
+            if event_id == "custom.search.key"
+                && payload_field(event_payload, "key").as_deref() == Some("Enter") =>
+        {
+            apply_custom_search();
+        }
         ui::Event::Blur => {
             if let Some(field_id) = event_id.strip_prefix("validate:") {
                 validate_on_blur(field_id);
@@ -1033,6 +1043,16 @@ async fn process_click(event_id: &str) {
                 delete_custom_rule(&mut lock_state(), index);
                 render_current();
             }
+        }
+        "custom.apply-search" => apply_custom_search(),
+        "custom.clear-search" => {
+            {
+                let mut state = lock_state();
+                state.custom_search_query.clear();
+                state.status = "已清空自定义规则搜索筛选。".into();
+                state.error = None;
+            }
+            render_current();
         }
         "resources.custom.toggle" | "resources.apps.toggle" => {
             let mut state = lock_state();
@@ -1635,6 +1655,10 @@ fn process_change(event_id: &str, payload: &str) {
                 state.search_query = value;
                 false
             }
+            "custom.search" => {
+                state.custom_search_query = value;
+                false
+            }
             "calendar.color" => {
                 if let CalendarItemDraft::Text { color, .. } = state.calendar.current_item_mut() {
                     *color = value;
@@ -1774,6 +1798,21 @@ fn apply_search() {
             "显示当前目录。".into()
         } else {
             "已按资源路径筛选。".into()
+        };
+    }
+    render_current();
+}
+
+fn apply_custom_search() {
+    {
+        let mut state = lock_state();
+        if state.busy() {
+            return;
+        }
+        state.status = if state.custom_search_query.trim().is_empty() {
+            "显示全部自定义规则。".into()
+        } else {
+            "已按关键词筛选自定义规则。".into()
         };
     }
     render_current();
@@ -1996,6 +2035,7 @@ async fn begin_crpack_pick() {
             state.thumbnail_cache.clear();
             state.filter_mode = ResourceFilter::Replaced;
             state.search_query.clear();
+            state.custom_search_query.clear();
             state.clear_busy();
 
             state.preview_uri = state
@@ -5783,6 +5823,34 @@ fn build_custom_rules(state: &UiSnapshot) -> ui::Element {
             content = content.child(build_template_conversion_controls(state));
         }
     }
+    let search = ui::Element::new(ui::ElementType::Input, Some(state.custom_search_query.as_str()))
+        .prop("placeholder", "搜索规则路径或目录内文件…")
+        .prop("size", "2")
+        .prop("variant", "surface")
+        .prop("radius", "medium")
+        .flex_grow(1.0)
+        .on(ui::Event::Change, "custom.search")
+        .on(ui::Event::KeyDown, "custom.search.key");
+    let mut search_row = ui::Element::new(ui::ElementType::Div, None)
+        .flex()
+        .flex_direction(ui::FlexDirection::Row)
+        .width_full()
+        .align_center()
+        .gap(6)
+        .child(search)
+        .child(button("筛选", "custom.apply-search", "soft", "gray").disabled_if(state.busy));
+    if !state.custom_search_query.trim().is_empty() {
+        search_row = search_row.child(
+            button("清空", "custom.clear-search", "ghost", "gray").disabled_if(state.busy),
+        );
+    }
+    content = content.child(search_row);
+
+    let (filtered_rules, filtered_unmapped) = filter_custom_rules(
+        &state.custom_rules,
+        &state.unmapped_assets,
+        &state.custom_search_query,
+    );
     let mut list = ui::Element::new(ui::ElementType::ScrollArea, None)
         .prop("type", "auto")
         .prop("scrollbars", "vertical")
@@ -5799,8 +5867,10 @@ fn build_custom_rules(state: &UiSnapshot) -> ui::Element {
             )
             .padding(12),
         );
+    } else if filtered_rules.is_empty() && filtered_unmapped.is_empty() {
+        list = list.child(text("没有匹配的自定义规则或文件。", 13).padding(12));
     }
-    for rule in &state.custom_rules {
+    for (rule, members) in filtered_rules {
         let mut row = ui::Element::new(ui::ElementType::Div, None)
             .flex()
             .flex_direction(ui::FlexDirection::Column)
@@ -5847,7 +5917,7 @@ fn build_custom_rules(state: &UiSnapshot) -> ui::Element {
                         .disabled_if(state.busy),
                     ),
             );
-        for (path, size) in &rule.members {
+        for (path, size) in members {
             row = row.child(
                 ui::Element::new(ui::ElementType::Div, None)
                     .flex()
@@ -5867,7 +5937,7 @@ fn build_custom_rules(state: &UiSnapshot) -> ui::Element {
         }
         list = list.child(row);
     }
-    for (path, size) in &state.unmapped_assets {
+    for (path, size) in filtered_unmapped {
         list = list.child(
             text(
                 &format!(
@@ -5880,6 +5950,51 @@ fn build_custom_rules(state: &UiSnapshot) -> ui::Element {
         );
     }
     content.child(list)
+}
+
+fn filter_custom_rules<'a>(
+    rules: &'a [RuleSnapshot],
+    unmapped_assets: &'a [(String, usize)],
+    query: &str,
+) -> (
+    Vec<(&'a RuleSnapshot, Vec<&'a (String, usize)>)>,
+    Vec<&'a (String, usize)>,
+) {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return (
+            rules
+                .iter()
+                .map(|rule| (rule, rule.members.iter().collect()))
+                .collect(),
+            unmapped_assets.iter().collect(),
+        );
+    }
+
+    let mut matched_rules = Vec::new();
+    for rule in rules {
+        let rule_matches = rule.source.to_lowercase().contains(&query)
+            || rule.destination.to_lowercase().contains(&query);
+        if rule_matches {
+            matched_rules.push((rule, rule.members.iter().collect()));
+        } else {
+            let matched_members: Vec<_> = rule
+                .members
+                .iter()
+                .filter(|(path, _)| path.to_lowercase().contains(&query))
+                .collect();
+            if !matched_members.is_empty() {
+                matched_rules.push((rule, matched_members));
+            }
+        }
+    }
+
+    let matched_unmapped = unmapped_assets
+        .iter()
+        .filter(|(path, _)| path.to_lowercase().contains(&query))
+        .collect();
+
+    (matched_rules, matched_unmapped)
 }
 
 fn custom_conversion_controls_visible(state: &UiSnapshot) -> bool {
@@ -8841,5 +8956,86 @@ mod tests {
                 color: "#00FFCC".into(),
             }
         );
+    }
+
+    #[test]
+    fn custom_rule_search_filters_rules_members_and_unmapped_assets() {
+        let mut state = UiState::default();
+        state.mappings = vec![
+            Mapping {
+                source: "/resource/other.bin".into(),
+                destination: "custom/other.bin".into(),
+            },
+            Mapping {
+                source: "/resource/app/".into(),
+                destination: "app/".into(),
+            },
+        ];
+        state.replacements.insert("custom/other.bin".into(), vec![1]);
+        state
+            .replacements
+            .insert("app/common/icon/charging.bin".into(), vec![2, 3]);
+        state
+            .replacements
+            .insert("app/common/icon/lock.bin".into(), vec![4, 5, 6]);
+        state
+            .replacements
+            .insert("orphan/charging_extra.bin".into(), vec![7]);
+        state
+            .replacements
+            .insert("orphan/unrelated.bin".into(), vec![8]);
+
+        // Empty query returns everything.
+        let snap_all = snapshot(&mut state);
+        let (rules, unmapped) = filter_custom_rules(
+            &snap_all.custom_rules,
+            &snap_all.unmapped_assets,
+            &snap_all.custom_search_query,
+        );
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[1].1.len(), 2);
+        assert_eq!(unmapped.len(), 2);
+
+        // Searching for a member filename keeps only the directory rule and the matching member,
+        // while preserving the original rule index and also filtering unmapped assets.
+        state.custom_search_query = "  CHARGING  ".into();
+        let snap_member = snapshot(&mut state);
+        assert_eq!(snap_member.custom_search_query, "  CHARGING  ");
+        let (rules, unmapped) = filter_custom_rules(
+            &snap_member.custom_rules,
+            &snap_member.unmapped_assets,
+            &snap_member.custom_search_query,
+        );
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].0.index, 1);
+        assert_eq!(rules[0].1.len(), 1);
+        assert_eq!(rules[0].1[0].0, "app/common/icon/charging.bin");
+        assert_eq!(unmapped.len(), 1);
+        assert_eq!(unmapped[0].0, "orphan/charging_extra.bin");
+
+        // Searching by directory rule source keeps all its members.
+        state.custom_search_query = "/resource/app/".into();
+        let snap_dir = snapshot(&mut state);
+        let (rules, unmapped) = filter_custom_rules(
+            &snap_dir.custom_rules,
+            &snap_dir.unmapped_assets,
+            &snap_dir.custom_search_query,
+        );
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].1.len(), 2);
+        assert!(unmapped.is_empty());
+
+        // Non-matching query returns empty filtered lists while leaving state intact.
+        state.custom_search_query = "nonexistent_asset_xyz".into();
+        let snap_none = snapshot(&mut state);
+        let (rules, unmapped) = filter_custom_rules(
+            &snap_none.custom_rules,
+            &snap_none.unmapped_assets,
+            &snap_none.custom_search_query,
+        );
+        assert!(rules.is_empty());
+        assert!(unmapped.is_empty());
+        assert_eq!(snap_none.custom_rules.len(), 2);
+        assert_eq!(snap_none.unmapped_assets.len(), 2);
     }
 }
