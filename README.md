@@ -4,7 +4,7 @@ An AstroBox NG API Level 4 Rust/WASM editor and native `corona` CLI for creating
 
 ## What it does
 
-- Opens a firmware `.bin` OTA ZIP/JAR containing `vela_resource.bin`, or a raw ROMFS image.
+- Opens a firmware `.bin` OTA ZIP/JAR containing `vela_resource.bin` or `app.bin`, or a raw ROMFS image. Band 11+ ships one `vela_resource.bin` mounted at `/resource`; Band 10 and older mount `app.bin` at `/resource/app`, and its tree is rebased onto that prefix so resource paths are always real device paths.
 - Browses the ROMFS resource tree without changing the source firmware.
 - Previews files recognized as LVGL images (v9 I8/A8/ARGB8888/I4/A4 uncompressed or RLE, v8 RGB565/I8), PNG, and JPEG.
 - Extracts the selected resource in its current state; recognized image resources can also be converted and extracted as PNG.

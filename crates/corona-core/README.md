@@ -2,7 +2,7 @@
 
 Shared Rust implementation for the AstroBox Corona editor and the native `corona` CLI.
 
-- Inspect OTA ZIP/JAR archives containing `vela_resource.bin`, or raw ROMFS images.
+- Inspect OTA ZIP/JAR archives containing `vela_resource.bin` or `app.bin`, or raw ROMFS images.
 - Inspect and convert supported LVGL, PNG and JPEG images using firmware originals as templates.
 - Build and strictly parse CRPack v1 archives.
 - Build declarative icon themes against multiple independently fingerprinted firmwares.

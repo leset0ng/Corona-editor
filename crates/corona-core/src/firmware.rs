@@ -10,6 +10,10 @@ use crate::lvgl::{self, I8Info};
 
 const ROMFS_MAGIC: &[u8; 8] = b"-rom1fs-";
 const MAX_OUTER_ENTRIES: usize = 256;
+/// OTA members that hold a ROMFS image, with the path prefix their mount point
+/// implies. Band 11+ ships one `vela_resource.bin` mounted at `/resource`;
+/// Band 10 and older split the tree and mount `app.bin` at `/resource/app`.
+const ROMFS_MEMBERS: [(&str, &str); 2] = [("vela_resource.bin", ""), ("app.bin", "app/")];
 const MAX_ROMFS_ENTRIES: usize = 50_000;
 const MAX_RESOURCE_PATH_BYTES: usize = 1024;
 
@@ -37,6 +41,7 @@ enum FirmwareSource {
     Archive {
         bytes: Vec<u8>,
         resource_index: usize,
+        member_name: &'static str,
     },
 }
 
@@ -52,7 +57,7 @@ impl FirmwareIndex {
     pub fn from_firmware(input: Vec<u8>) -> Result<Self, String> {
         if input.starts_with(ROMFS_MAGIC) {
             let resource_size = input.len() as u64;
-            let (files, directories) = index_romfs(input.as_slice(), resource_size)?;
+            let (files, directories) = index_romfs(input.as_slice(), resource_size, "")?;
             return Ok(Self::from_parts(
                 FirmwareSource::RawRomfs(input),
                 files,
@@ -60,7 +65,7 @@ impl FirmwareIndex {
             ));
         }
 
-        let (resource_index, files, directories) = {
+        let (resource_index, member_name, files, directories) = {
             let mut archive = ZipArchive::new(Cursor::new(input.as_slice()))
                 .map_err(|error| format!("firmware is not a readable ZIP/JAR archive: {error}"))?;
             if archive.is_empty() || archive.len() > MAX_OUTER_ENTRIES {
@@ -69,6 +74,7 @@ impl FirmwareIndex {
 
             let mut seen = HashSet::with_capacity(archive.len());
             let mut resource_index = None;
+            let mut resource_member = None;
             for index in 0..archive.len() {
                 let entry = archive
                     .by_index(index)
@@ -90,28 +96,39 @@ impl FirmwareIndex {
                         "firmware ZIP uses an unsupported compression method: {name}"
                     ));
                 }
-                if name == "vela_resource.bin" {
+                if let Some((member, prefix)) = ROMFS_MEMBERS.iter().find(|(m, _)| *m == name) {
                     if entry.is_dir() {
-                        return Err("vela_resource.bin is not a regular file".into());
+                        return Err(format!("{member} is not a regular file"));
+                    }
+                    if resource_index.is_some() {
+                        return Err(format!(
+                            "firmware archive contains more than one ROMFS image; {} conflicts with {}",
+                            name,
+                            resource_member.map_or("", |(member, _)| member)
+                        ));
                     }
                     resource_index = Some(index);
+                    resource_member = Some((*member, *prefix));
                 }
             }
 
-            let index = resource_index
-                .ok_or_else(|| "firmware archive has no root vela_resource.bin".to_string())?;
+            let index = resource_index.ok_or_else(|| {
+                "firmware archive has no root vela_resource.bin or app.bin".to_string()
+            })?;
+            let (member, prefix) = resource_member.expect("selected member metadata");
             let mut entry = archive
                 .by_index(index)
-                .map_err(|error| format!("could not open vela_resource.bin: {error}"))?;
+                .map_err(|error| format!("could not open {member}: {error}"))?;
             let resource_size = entry.size();
-            let (files, directories) = index_romfs(&mut entry, resource_size)?;
-            (index, files, directories)
+            let (files, directories) = index_romfs(&mut entry, resource_size, prefix)?;
+            (index, member, files, directories)
         };
 
         Ok(Self::from_parts(
             FirmwareSource::Archive {
                 bytes: input,
                 resource_index,
+                member_name,
             },
             files,
             directories,
@@ -120,7 +137,7 @@ impl FirmwareIndex {
 
     pub fn from_romfs(resource: Vec<u8>) -> Result<Self, String> {
         let resource_size = resource.len() as u64;
-        let (files, directories) = index_romfs(resource.as_slice(), resource_size)?;
+        let (files, directories) = index_romfs(resource.as_slice(), resource_size, "")?;
         Ok(Self::from_parts(
             FirmwareSource::RawRomfs(resource),
             files,
@@ -387,12 +404,13 @@ impl FirmwareSource {
             Self::Archive {
                 bytes,
                 resource_index,
+                member_name,
             } => {
                 let mut archive = ZipArchive::new(Cursor::new(bytes.as_slice()))
                     .map_err(|error| format!("could not reopen firmware archive: {error}"))?;
                 let mut entry = archive
                     .by_index(*resource_index)
-                    .map_err(|error| format!("could not reopen vela_resource.bin: {error}"))?;
+                    .map_err(|error| format!("could not reopen {member_name}: {error}"))?;
                 let mut reader = ForwardReader::new(&mut entry);
                 for file in files {
                     reader.advance_to(file.offset as u64)?;
@@ -440,12 +458,13 @@ impl FirmwareSource {
             Self::Archive {
                 bytes: archive_bytes,
                 resource_index,
+                member_name,
             } => {
                 let mut archive = ZipArchive::new(Cursor::new(archive_bytes.as_slice()))
                     .map_err(|error| format!("could not reopen firmware archive: {error}"))?;
                 let mut entry = archive
                     .by_index(*resource_index)
-                    .map_err(|error| format!("could not reopen vela_resource.bin: {error}"))?;
+                    .map_err(|error| format!("could not reopen {member_name}: {error}"))?;
                 let mut reader = ForwardReader::new(&mut entry);
                 for file in files {
                     reader.advance_to(file.offset as u64)?;
@@ -481,12 +500,13 @@ impl FirmwareSource {
             Self::Archive {
                 bytes: archive_bytes,
                 resource_index,
+                member_name,
             } => {
                 let mut archive = ZipArchive::new(Cursor::new(archive_bytes.as_slice()))
                     .map_err(|error| format!("could not reopen firmware archive: {error}"))?;
                 let mut entry = archive
                     .by_index(*resource_index)
-                    .map_err(|error| format!("could not reopen vela_resource.bin: {error}"))?;
+                    .map_err(|error| format!("could not reopen {member_name}: {error}"))?;
                 let mut reader = ForwardReader::new(&mut entry);
                 reader.advance_to(offset as u64)?;
                 reader.read_exact(&mut bytes)?;
@@ -593,16 +613,17 @@ impl<R: Read> Read for ForwardReader<R> {
 fn index_romfs<R: Read>(
     reader: R,
     resource_size: u64,
+    prefix: &str,
 ) -> Result<(Vec<ResourceFile>, HashSet<String>), String> {
     let mut reader = ForwardReader::new(reader);
     if resource_size < 32 {
-        return Err("vela_resource.bin is not a ROMFS image".into());
+        return Err("firmware resource image is not a ROMFS image".into());
     }
 
     let mut header = [0u8; 16];
     reader.read_exact(&mut header)?;
     if &header[..8] != ROMFS_MAGIC {
-        return Err("vela_resource.bin is not a ROMFS image".into());
+        return Err("firmware resource image is not a ROMFS image".into());
     }
     let declared = u64::from(u32::from_be_bytes(
         header[8..12].try_into().expect("ROMFS size field"),
@@ -625,12 +646,18 @@ fn index_romfs<R: Read>(
     let mut directories = HashSet::new();
     let mut file_paths = HashSet::new();
     let mut seen_offsets = HashSet::new();
+    // A split OTA member such as `app.bin` is mounted below `/resource/app`, so
+    // its in-image root is not the resource root: rebase every path onto it.
+    let root_parent = prefix.trim_end_matches('/').to_string();
+    if !root_parent.is_empty() {
+        directories.insert(root_parent.clone());
+    }
     // Process nodes and image headers in physical order; deflated ZIP members cannot seek.
     let mut pending = BinaryHeap::new();
     pending.push(Reverse((
         root_offset,
         RomfsEvent::Entry {
-            parent: String::new(),
+            parent: root_parent,
         },
     )));
 
@@ -893,6 +920,46 @@ mod tests {
     fn rejects_an_archive_without_the_resource_image() {
         let bytes = zip_with_file("other.bin", b"not a ROMFS");
         assert!(FirmwareIndex::from_firmware(bytes).is_err());
+    }
+
+    #[test]
+    fn mounts_a_split_app_member_under_the_resource_app_prefix() {
+        // Band 10 and older OTAs mount `app.bin` at `/resource/app` instead of
+        // shipping one `vela_resource.bin` at `/resource`.
+        let romfs = synthetic_romfs();
+        let bytes = zip_with_file("app.bin", &romfs);
+        let index = FirmwareIndex::from_firmware(bytes).unwrap();
+        assert_eq!(index.file_count(), 1);
+        let file = index.file("app/app/icons/test.bin").expect("rebased path");
+        assert_eq!(
+            index.file_bytes(&file.path).unwrap().unwrap().as_slice(),
+            b"test"
+        );
+        assert!(index.directory_exists("app"));
+        assert!(index.directory_exists("app/app/icons"));
+        assert!(
+            index
+                .entries_in_dir("app/app/icons")
+                .iter()
+                .any(|entry| entry.name == "test.bin")
+        );
+    }
+
+    #[test]
+    fn rejects_an_archive_carrying_two_resource_images() {
+        let romfs = synthetic_romfs();
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        for member in ["vela_resource.bin", "app.bin"] {
+            writer.start_file(member, options).unwrap();
+            writer.write_all(&romfs).unwrap();
+        }
+        let bytes = writer.finish().unwrap().into_inner();
+        let error = match FirmwareIndex::from_firmware(bytes) {
+            Ok(_) => panic!("expected a conflicting-member error"),
+            Err(error) => error,
+        };
+        assert!(error.contains("more than one ROMFS image"));
     }
 
     #[test]

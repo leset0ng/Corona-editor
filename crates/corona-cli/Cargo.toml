@@ -1,6 +1,6 @@
 [package]
 name = "corona-cli"
-version = "0.2.5"
+version = "0.2.6"
 edition = "2024"
 rust-version = "1.88"
 description = "Build icon themes for multiple watch firmwares as CRPack resource packs"
