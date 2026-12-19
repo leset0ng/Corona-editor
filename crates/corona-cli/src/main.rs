@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use tempfile::NamedTempFile;
 
 mod adapt;
+mod calendar;
 mod icon;
 mod import_pack;
 mod mapping;
@@ -42,6 +43,11 @@ enum Command {
     Icon {
         #[command(subcommand)]
         command: icon::IconCommand,
+    },
+    /// Edit and preview dynamic calendar icons for a firmware target.
+    Calendar {
+        #[command(subcommand)]
+        command: calendar::CalendarCommand,
     },
     /// Manage arbitrary runtime files and ordered filesystem mappings.
     Mapping {
@@ -237,6 +243,7 @@ fn main() -> ExitCode {
         Command::Target { .. } => "target add",
         Command::Icon { command } => command.name(),
         Command::Mapping { command } => command.name(),
+        Command::Calendar { command } => command.name(),
         Command::Ls(_) => "ls",
         Command::Extract(_) => "extract",
         Command::Check(_) => "check",
@@ -374,6 +381,7 @@ fn run(command: Command) -> Result<Value> {
         } => target_add(args),
         Command::Icon { command } => icon::run(command),
         Command::Mapping { command } => mapping::run(command),
+        Command::Calendar { command } => calendar::run(command),
         Command::Ls(args) => list(args),
         Command::Extract(args) => extract(args),
         Command::Check(args) => check_build(args, None),
@@ -517,7 +525,12 @@ fn target_add(args: TargetAdd) -> Result<Value> {
         let previous = project::load_target(&project, &args.id)?;
         let previous =
             serde_json::to_value(previous).map_err(|e| Failure::new("json", e.to_string()))?;
-        for field in ["runtimeFiles", "runtimeMappings", "runtimeQuickappIcons"] {
+        for field in [
+            "runtimeFiles",
+            "runtimeMappings",
+            "runtimeQuickappIcons",
+            "calendar",
+        ] {
             if let Some(declaration) = previous.get(field) {
                 value[field] = declaration.clone();
             }

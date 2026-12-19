@@ -23,9 +23,9 @@ pub(super) enum MappingCommand {
 #[derive(Args)]
 pub(super) struct Selection {
     #[arg(long, default_value = ".")]
-    theme: PathBuf,
+    pub(super) theme: PathBuf,
     #[arg(long)]
-    target: String,
+    pub(super) target: String,
 }
 
 #[derive(Args)]
@@ -85,7 +85,7 @@ pub(super) fn run(command: MappingCommand) -> Result<Value> {
                 "runtimeMappingCount":target.runtime_mappings.len(),
                 "runtimeFileCount":target.runtime_files.len()}))
         }
-        MappingCommand::Add(args) => add(args),
+        MappingCommand::Add(args) => add(args, |_| Ok(())),
         MappingCommand::Remove(args) => remove(args),
     }
 }
@@ -103,7 +103,7 @@ pub(super) fn collect_inputs(config: &Value, root: &Path, inputs: &mut Vec<PathB
     }
 }
 
-fn load(
+pub(super) fn load(
     selection: &Selection,
 ) -> Result<(
     project::ThemeProject,
@@ -129,7 +129,42 @@ fn references(mapping: &crpack::Mapping, destination: &str) -> bool {
         || (mapping.destination.ends_with('/') && destination.starts_with(&mapping.destination))
 }
 
-fn add(args: Add) -> Result<Value> {
+pub(super) fn calendar_background(
+    selection: Selection,
+    source: String,
+    input: Option<PathBuf>,
+    destination: Option<String>,
+    force: bool,
+) -> Result<Value> {
+    if input.is_none() {
+        return remove(Remove { selection, source });
+    }
+    add(
+        Add {
+            selection,
+            source,
+            input,
+            force,
+            destination,
+            template: None,
+            raw: false,
+            allow_quantize: false,
+            filter: None,
+        },
+        |bytes| {
+            let info = app_icons::inspect_bin(bytes)?;
+            if (info.width, info.height) != (112, 112) {
+                return Err(Failure::new(
+                    "calendar_background",
+                    "calendar background must be 112x112",
+                ));
+            }
+            Ok(())
+        },
+    )
+}
+
+fn add(args: Add, validate_encoded: impl FnOnce(&[u8]) -> Result<()>) -> Result<Value> {
     crpack::validate_absolute_source(&args.source)?;
     let (theme, mut target, config, mut protected) = load(&args.selection)?;
     let existing = target
@@ -180,6 +215,16 @@ fn add(args: Add) -> Result<Value> {
                     .iter()
                     .enumerate()
                     .any(|(index, rule)| Some(index) != existing && references(rule, &destination))
+                && !target
+                    .calendar
+                    .as_ref()
+                    .or(theme.theme.calendar.as_ref())
+                    .is_some_and(|cal| cal.referenced_images().contains(&destination.as_str()))
+                && !target
+                    .backgrounds
+                    .as_ref()
+                    .or(theme.theme.backgrounds.as_ref())
+                    .is_some_and(|bg| bg.referenced_images().contains(&destination.as_str()))
                 && !target
                     .runtime_quickapp_icons
                     .iter()
@@ -251,6 +296,7 @@ fn add(args: Add) -> Result<Value> {
                 "encoded runtime file exceeds 64 MiB",
             ));
         }
+        validate_encoded(&encoded.bytes)?;
         protected.push(input.clone());
         if let Some(path) = &args.template {
             protected.push(path.clone());

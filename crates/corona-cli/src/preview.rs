@@ -295,7 +295,7 @@ fn flush_sheet(
     Ok(())
 }
 
-fn png(image: &RgbaImage) -> Result<Vec<u8>> {
+pub(super) fn png(image: &RgbaImage) -> Result<Vec<u8>> {
     // Encoder borrows the image; avoid cloning a complete contact sheet.
     let mut bytes = Vec::new();
     use image::ImageEncoder;
@@ -359,7 +359,9 @@ fn raster_bounded(bytes: &[u8]) -> std::result::Result<RgbaImage, String> {
         .map_err(|e| e.to_string())
 }
 
-fn decode_bounded(bytes: &[u8]) -> std::result::Result<(lvgl::ImageInfo, RgbaImage), String> {
+pub(super) fn decode_bounded(
+    bytes: &[u8],
+) -> std::result::Result<(lvgl::ImageInfo, RgbaImage), String> {
     if bytes.len() > project::MAX_TEMPLATE_BYTES {
         return Err("replacement exceeds 64 MiB limit".into());
     }

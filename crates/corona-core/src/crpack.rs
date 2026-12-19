@@ -365,14 +365,14 @@ pub fn build_crpack_with_mappings(
             );
         }
     }
-    if let Some(calendar) = options.calendar {
-        if !calendar.is_empty() {
-            manifest.insert(
-                "calendar".into(),
-                serde_json::to_value(calendar)
-                    .map_err(|error| format!("could not serialize calendar: {error}"))?,
-            );
-        }
+    if let Some(calendar) = options.calendar.filter(|cal| !cal.is_empty()) {
+        manifest.insert(
+            "calendar".into(),
+            serde_json::to_value(calendar)
+                .map_err(|error| format!("could not serialize calendar: {error}"))?,
+        );
+        // Project declarations must satisfy the same constraints as imported packs.
+        parse_manifest_calendar(&manifest, options.theme_id)?;
     }
     if let Some(version) = options.version {
         manifest.insert("version".into(), Value::String(version.to_string()));

@@ -44,7 +44,7 @@ corona target add band11-B --theme my-icons \
   --firmware /path/to/firmware-B.bin --device another-firmware
 ```
 
-`init` creates empty role/binding maps: it does not guess which resources represent an icon. It also works without `--firmware`; add targets later. `target add` records the SHA-256 of the entire firmware and refuses to overwrite an existing target unless `--force` is given. Replacing a target resets its firmware bindings/overrides but retains its explicit runtime files, mappings and imported application declarations; review the new firmware and re-add firmware bindings deliberately.
+`init` creates empty role/binding maps: it does not guess which resources represent an icon. It also works without `--firmware`; add targets later. `target add` records the SHA-256 of the entire firmware and refuses to overwrite an existing target unless `--force` is given. Replacing a target resets its firmware bindings/overrides but retains its explicit runtime files, mappings, calendar and imported application declarations. Review the new firmware and re-add firmware bindings deliberately.
 
 Inspect each firmware and extract original reference images:
 
@@ -204,6 +204,40 @@ Builds emit a mapping with source `/data/canopus/manager_icon.bin` and archive d
 **Device support warning:** native icon application currently targets Band 11 firmware `.139`/`.155`. Do not assume `.043` supports these PNG/memory-source rendering paths. Successful check/build/preview validates encoding and package structure, not installation, device compatibility or on-watch appearance; install with a matching Manager/device integration.
 
 Reads are bounded (64 MiB per input/template, 1 MiB config). Theme updates are staged and atomically published; inputs/templates/firmware and their symlink/hardlink aliases are protected. Redirected asset directories and symlink theme files are refused. Other project configs cannot be overwritten. Asset publication precedes the config update, so an I/O failure can leave unbound copied assets but never a declaration referencing an incomplete copy.
+
+## Dynamic calendar icons
+
+Use a pinned target. From a theme directory, edit the weekday, supply an optional background, and preview a Saturday before building.
+
+```bash
+corona calendar show --target band11-A --json
+corona calendar set weekday --target band11-A --type text \
+  --align top_mid --x 0 --y 15 --size 17 --color '#E94640'
+corona calendar set day --target band11-A --align center --y 8 --size 42
+corona calendar set month --target band11-A --type none
+corona calendar background --target band11-A --input ./bg.png
+corona calendar preview --target band11-A --date 2026-12-19 --output ./saturday.svg
+corona build --target band11-A
+```
+
+All five calendar commands accept `--theme` (default `.`) and `--json`. `show` reports the declaration, its origin (`target`, `theme` or `device`) and applicable runtime mapping rules without loading firmware. The first edit copies an inherited theme calendar into the target because target declarations override the whole calendar. Subsequent edits keep unspecified properties of the same layer type. Switching types starts fresh. The CLI validates the proposed pack before saving a layer.
+
+- Choose `month`, `day` or `weekday`. Use `--type none` to hide a layer. An omitted layer follows device defaults. A new visible layer defaults to text.
+- Set `--align top_left|top_mid|top_right|center` and offsets `--x` and `--y` from −112 to 112. Negative values such as `--y -8` are accepted.
+- Text accepts `--size 8` through `--size 72` and `--color '#RRGGBB'`. Use `--size 0` or `--color native` to restore native attributes.
+- `--context labels.json` reads a JSON string array with 12 months, 31 days or 7 weekdays, starting in January, on day 1 or on Monday. For example, use `["Mon","Tue","Wed","Thu","Fri","Sat","Sun"]` for English weekdays. An empty label hides that entry. An empty array restores automatic text.
+- `--type image --context frames.json` takes the same counts of archive-relative `.bin` paths already supplied by the project, including imported frames. The command does not copy local frame paths. Image layers retain their encoded dimensions.
+
+The background is a regular resource mapping. Use a 112×112 PNG or supported LVGL BIN. The CLI reuses an exact mapping or looks for `launcher_icon.bin` (Band 11) and `calendar_background_icon.bin` (P67) under `app/perpetual_calendar/`. Use `--resource launcher` or `--resource background` to explicitly select a path. Replacing an existing rule requires `--force`. Shared assets and directory mappings are protected.
+
+`preview` writes a self-contained 112×112 SVG. It selects frames from the supplied Gregorian date and layers the month, day and weekday over the mapped background, original firmware resource or transparency. It uses local fonts, approximate native attributes and Chinese weekday labels when no labels are supplied. Check the watch for exact typography and localization. Pass `--force` to overwrite a previous preview.
+
+```bash
+# Restore theme or device layers, keeping the background.
+corona calendar reset --target band11-A
+# Detach the exact background mapping, retaining packaged files.
+corona calendar background --target band11-A --clear
+```
 
 ## Custom runtime files and rules
 

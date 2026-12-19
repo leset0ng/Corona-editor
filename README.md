@@ -38,6 +38,20 @@ For installation from crates.io, use `cargo install corona-cli --locked`. The cr
 
 Existing packs can be imported with `corona import pack.crpack --into ./theme --firmware firmware.bin --target p67-3.101.043`. Import defaults to preserving original archive paths, ordered rules, application declarations and all file bytes, even when sources are absent from firmware. Use `--normalize-firmware` to opt into the older editable firmware-role workflow. `corona plan --theme ./theme --from p67-3.101.043 --target q66-4.100.155` proposes bindings without changing them; `corona preview --theme ./theme --target q66-4.100.155 --verify` previews actual encoded resources and verifies conversion. Explicit target exclusions let one firmware retain icons another firmware cannot use. Native batch operations traverse compressed resources once instead of restarting decompression for every icon.
 
+### Dynamic calendar icons
+
+Edit a target's calendar layers and preview a date using the same CRPack declaration as the plugin's calendar workshop.
+
+```bash
+corona calendar show --theme my-icons --target band11-A --json
+corona calendar set weekday --theme my-icons --target band11-A \
+  --align top_mid --x 0 --y 15 --size 17 --color '#E94640'
+corona calendar preview --theme my-icons --target band11-A \
+  --date 2026-12-19 --output saturday.svg
+```
+
+Use `corona calendar background --theme my-icons --target band11-A --input bg.png` to supply a 112×112 background. The SVG uses local fonts. See the [CLI guide](crates/corona-cli/README.md#dynamic-calendar-icons) for image layers, device defaults and reset behavior.
+
 ### Custom runtime rules
 
 ```bash
