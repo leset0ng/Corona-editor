@@ -5,7 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand, ValueEnum, error::ErrorKind};
-use corona_core::{crpack, lvgl, project};
+use corona_core::{crpack, firmware, lvgl, project};
 use serde_json::{Value, json};
 use tempfile::NamedTempFile;
 
@@ -147,7 +147,7 @@ enum ExtractFormat {
 struct Extract {
     #[command(flatten)]
     source: FirmwareSelector,
-    /// Repeat for batch extraction; --output is a directory when selecting multiple resources.
+    /// Indexed path or device source. Repeat for batch extraction into a directory.
     #[arg(long, required = true)]
     resource: Vec<String>,
     #[arg(long = "as", value_enum, default_value = "raw")]
@@ -605,8 +605,14 @@ fn list(args: List) -> Result<Value> {
                 .is_none_or(|search| file.path.contains(search))
         })
         .collect();
-    let resources: Vec<Value> = matching.iter().skip(args.offset).take(args.limit.unwrap_or(usize::MAX))
-        .map(|file| json!({ "path": file.path, "size": file.size, "image": file.image.map(image_json) }))
+    let resources: Vec<Value> = matching
+        .iter()
+        .skip(args.offset)
+        .take(args.limit.unwrap_or(usize::MAX))
+        .map(|file| {
+            json!({ "path": file.path, "source": firmware::resource_source(&file.path),
+            "size": file.size, "image": file.image.map(image_json) })
+        })
         .collect();
     let next = args.offset.saturating_add(resources.len());
     Ok(
@@ -639,7 +645,7 @@ fn validate_extract_resource(
     Ok(())
 }
 
-fn extract(args: Extract) -> Result<Value> {
+fn extract(mut args: Extract) -> Result<Value> {
     use std::collections::{BTreeMap, BTreeSet};
     path_text(&args.output)?;
     if args.resource.is_empty() {
@@ -649,7 +655,10 @@ fn extract(args: Extract) -> Result<Value> {
     let multiple = args.resource.len() > 1;
     let mut destinations = BTreeMap::new();
     let mut output_paths = BTreeSet::new();
-    for resource in &args.resource {
+    for resource in &mut args.resource {
+        if let Some(path) = firmware::resource_path(resource) {
+            *resource = path.to_owned();
+        }
         crpack::validate_relative_path(resource)?;
         let file = resolved.loaded.index.file(resource).ok_or_else(|| {
             Failure::new(
@@ -659,7 +668,7 @@ fn extract(args: Extract) -> Result<Value> {
         })?;
         validate_extract_resource(file.size, file.image.is_some(), args.format)?;
         let destination = if multiple {
-            let mut relative = PathBuf::from(resource);
+            let mut relative = PathBuf::from(resource.as_str());
             if matches!(args.format, ExtractFormat::Png) {
                 relative.set_extension("png");
             }

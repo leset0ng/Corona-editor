@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use crate::app_icons;
 pub use crate::app_icons::AppIconAsset;
 use crate::crpack::{self, Mapping, PackOptions, QuickappIcon};
-use crate::firmware::FirmwareIndex;
+use crate::firmware::{FirmwareIndex, resource_source};
 use crate::lvgl;
 use crate::runtime::{self, RuntimeAsset};
 
@@ -760,7 +760,7 @@ fn prepare_loaded_target(
     // With runtime authoring, grouped firmware rules could accidentally map
     // unmapped runtime siblings or duplicate preserved directory sources. Exact
     // firmware exceptions come first; runtime rules retain their authored order.
-    // Legacy firmware-only projects keep their original grouped inference.
+    // Firmware-only projects keep their original grouped inference.
     let has_runtime = !target.runtime_files.is_empty()
         || !target.runtime_mappings.is_empty()
         || !target.runtime_quickapp_icons.is_empty();
@@ -768,7 +768,7 @@ fn prepare_loaded_target(
         replacements
             .keys()
             .map(|path| Mapping {
-                source: format!("/resource/{path}"),
+                source: resource_source(path),
                 destination: path.clone(),
             })
             .collect()

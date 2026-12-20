@@ -381,19 +381,7 @@ pub(super) fn decode_bounded(
     if u64::from(info.width) * u64::from(info.height) > MAX_PIXELS {
         return Err("image exceeds 16-megapixel limit".into());
     }
-    if info.format.is_rle() {
-        let header = bytes.get(20..24).ok_or("truncated RLE header")?;
-        let expanded = u32::from_le_bytes(header.try_into().unwrap()) as usize;
-        let palette = match info.format {
-            lvgl::ImageFormatKind::Lvgl9I8Rle => 1024,
-            lvgl::ImageFormatKind::Lvgl9I4Rle => 64,
-            _ => 0,
-        };
-        let expected = usize::from(info.stride) * usize::from(info.height) + palette;
-        if expanded < expected || expanded > project::MAX_TEMPLATE_BYTES {
-            return Err("RLE expanded payload does not match bounded image dimensions".into());
-        }
-    }
+    // Core bounds RLE expansion using the format-specific v8 or v9 layout.
     lvgl::decode_to_rgba(bytes)
 }
 

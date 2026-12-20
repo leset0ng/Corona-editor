@@ -4,9 +4,10 @@ An AstroBox NG API Level 4 Rust/WASM editor and native `corona` CLI for creating
 
 ## What it does
 
-- Opens a firmware `.bin` OTA ZIP/JAR containing `vela_resource.bin` or `app.bin`, or a raw ROMFS image. Band 11+ ships one `vela_resource.bin` mounted at `/resource`; Band 10 and older mount `app.bin` at `/resource/app`, and its tree is rebased onto that prefix so resource paths are always real device paths.
+- Opens a firmware `.bin` OTA ZIP/JAR containing `vela_resource.bin` or `app.bin`, or a raw ROMFS image. Band 11+ ships one `vela_resource.bin` mounted at `/resource`; Split ZIP packages on Band 9 and 10 mount `app.bin` at `/resource/app`.
+- Opens Band 9 Pro (N67) full ZZ firmware directly. Tested with the Chinese `3.1.190` release. Browse `system/image/launcher/` or search for `alarm.rle`. Exported mappings point to `/system/image/`. The importer indexes loose images and EGMI entries with unambiguous names found in the firmware. Entries with only a numeric ID or a dynamically generated name are omitted. It retains the indexed bytes in memory and releases the OTA after import.
 - Browses the ROMFS resource tree without changing the source firmware.
-- Previews files recognized as LVGL images (v9 I8/A8/ARGB8888/I4/A4 uncompressed or RLE, v8 RGB565/I8), PNG, and JPEG.
+- Previews files recognized as LVGL images (v9 I8/A8/ARGB8888/I4/A4 uncompressed or RLE, v8 RGB565 and plain or RLE I8), PNG, and JPEG.
 - Extracts the selected resource in its current state; recognized image resources can also be converted and extracted as PNG.
 - Replaces a selected resource with a PNG converted against its original BIN template (with bidirectional conversion across supported formats), or with arbitrary file bytes.
 - Edits third-party application icons separately from the firmware tree: Canopus uses its exact runtime-path mapping, while QuickApps use package-based `quickappIcons` declarations.
@@ -50,7 +51,7 @@ corona calendar preview --theme my-icons --target band11-A \
   --date 2026-12-19 --output saturday.svg
 ```
 
-Use `corona calendar background --theme my-icons --target band11-A --input bg.png` to supply a 112×112 background. The SVG uses local fonts. See the [CLI guide](crates/corona-cli/README.md#dynamic-calendar-icons) for image layers, device defaults and reset behavior.
+Use `corona calendar background --theme my-icons --target band11-A --input bg.png` to supply a background (96×96 on Band 9 Pro, 112×112 on other supported targets). The SVG uses local fonts. See the [CLI guide](crates/corona-cli/README.md#dynamic-calendar-icons) for image layers, device defaults and reset behavior.
 
 ### Custom runtime rules
 
@@ -105,6 +106,8 @@ The root package remains the plugin; `crates/corona-core` and `crates/corona-cli
 ```bash
 cargo test --locked
 cargo test -p corona-crpack-builder
-CORONA_TEST_FIRMWARE="$HOME/develop/temp/miwear.watch.q66tc_v4.100.155_full_f1c824fe.bin" \
+CORONA_TEST_FIRMWARE="/path/to/miwear.watch.q66tc_v4.100.155_full_f1c824fe.bin" \
   cargo test -p corona-core parses_real_firmware_when_requested -- --nocapture
+fw="/path/to/miwear.watch.n67cn_v3.1.190_full_77174e6a.bin"
+CORONA_TEST_FIRMWARE="$fw" cargo test --locked --workspace
 ```

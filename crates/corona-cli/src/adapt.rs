@@ -35,7 +35,7 @@ fn tokens(value: &str) -> BTreeSet<String> {
         .filter(|part| {
             !matches!(
                 part.as_str(),
-                "app" | "bin" | "png" | "launcher" | "icon" | "resource"
+                "app" | "bin" | "rle" | "png" | "launcher" | "icon" | "resource"
             )
         })
         .collect()
@@ -56,10 +56,14 @@ fn canonical(token: &str) -> &str {
 }
 
 fn normalized_tokens(value: &str) -> BTreeSet<String> {
-    tokens(value)
+    tokens(value.strip_prefix("system/image/").unwrap_or(value))
         .into_iter()
         .map(|token| canonical(&token).to_owned())
         .collect()
+}
+
+fn launcher_slot(path: &str) -> bool {
+    path.starts_with("system/image/launcher/") || path.ends_with("/launcher.bin")
 }
 
 fn paths(binding: &project::Binding) -> Vec<&str> {
@@ -143,6 +147,9 @@ pub(super) fn run(args: Plan) -> Result<Value> {
                 indices.extend(matches);
             }
         }
+        let from_launcher = source_paths
+            .iter()
+            .any(|path| path.starts_with("app/launcher/") || launcher_slot(path));
         let mut ranked: Vec<(i32, &ResourceFile, Vec<&str>)> = indices
             .into_iter()
             .map(|index| {
@@ -170,10 +177,7 @@ pub(super) fn run(args: Plan) -> Result<Value> {
                     score += 8;
                     reasons.push("same_dimensions");
                 }
-                if source_paths.iter().any(|path| {
-                    path.starts_with("app/launcher/") || path.ends_with("/launcher.bin")
-                }) && file.path.ends_with("/launcher.bin")
-                {
+                if from_launcher && launcher_slot(&file.path) {
                     score += 30;
                     reasons.push("launcher_slot_candidate");
                 }
@@ -289,5 +293,9 @@ mod tests {
         assert!(normalized_tokens("oxygen").contains("oxygen"));
         assert!(normalized_tokens("app/spo2/launcher.bin").contains("oxygen"));
         assert!(!normalized_tokens("app/timer/icon/stop.bin").contains("launcher"));
+        let alarm = "system/image/launcher/alarm.rle";
+        assert_eq!(normalized_tokens(alarm), normalized_tokens("alarm"));
+        assert!(launcher_slot(alarm));
+        assert!(!launcher_slot("system/image/alarm/stop.rle"));
     }
 }

@@ -4,6 +4,8 @@ use std::io::{Cursor, Read};
 use image::{DynamicImage, ImageFormat, ImageReader, Limits, RgbaImage};
 use serde::{Deserialize, Serialize};
 
+const RLE_HEADER_BYTES_V8: usize = 12;
+const RLE_MAGIC_V8: u32 = 0x5aa5_21e0;
 const HEADER_BYTES_V9: usize = 12;
 const COMP_HEADER_BYTES_V9: usize = 12;
 const PALETTE_BYTES_I8: usize = 256 * 4;
@@ -97,6 +99,7 @@ pub enum ImageFormatKind {
     Lvgl9A4Rle,
     Lvgl8Rgb565,
     Lvgl8I8,
+    Lvgl8I8Rle,
     Png,
     Jpeg,
 }
@@ -116,6 +119,7 @@ impl ImageFormatKind {
             Self::Lvgl9A4Rle => "LVGL v9 A4 (RLE)",
             Self::Lvgl8Rgb565 => "LVGL v8 RGB565",
             Self::Lvgl8I8 => "LVGL v8 I8",
+            Self::Lvgl8I8Rle => "LVGL v8 I8 (RLE)",
             Self::Png => "PNG",
             Self::Jpeg => "JPEG",
         }
@@ -124,7 +128,8 @@ impl ImageFormatKind {
     pub fn is_rle(&self) -> bool {
         matches!(
             self,
-            Self::Lvgl9I8Rle
+            Self::Lvgl8I8Rle
+                | Self::Lvgl9I8Rle
                 | Self::Lvgl9A8Rle
                 | Self::Lvgl9Argb8888Rle
                 | Self::Lvgl9I4Rle
@@ -176,7 +181,37 @@ pub fn rle_decompress(input_data: &[u8], output_len: usize) -> Vec<u8> {
     output
 }
 
+// Unlike v9, the v8 stream must consume every byte and expand to exactly the
+// palette and pixel count derived from the 11-bit dimensions.
+fn unpack_lvgl8_rle(mut input: &[u8], size: usize) -> Result<Vec<u8>, String> {
+    let mut output = Vec::with_capacity(size);
+    while let Some((&op, rest)) = input.split_first() {
+        let count = usize::from(op & 0x7f);
+        let literal = op & 0x80 != 0;
+        if count == 0 || count > size - output.len() {
+            return Err("invalid LVGL8 RLE run length".into());
+        }
+        let (run, remaining) = rest
+            .split_at_checked(if literal { count } else { 1 })
+            .ok_or("truncated LVGL8 RLE run")?;
+        if literal {
+            output.extend_from_slice(run);
+        } else {
+            output.resize(output.len() + count, run[0]);
+        }
+        input = remaining;
+    }
+    if output.len() != size {
+        return Err("truncated LVGL8 RLE image".into());
+    }
+    Ok(output)
+}
+
 pub fn rle_compress(data: &[u8]) -> Vec<u8> {
+    rle_compress_with_min_run(data, 2)
+}
+
+fn rle_compress_with_min_run(data: &[u8], min_run: usize) -> Vec<u8> {
     let mut out = Vec::new();
     let n = data.len();
     let mut i = 0;
@@ -186,22 +221,21 @@ pub fn rle_compress(data: &[u8]) -> Vec<u8> {
             run_len += 1;
         }
 
-        if run_len >= 2 {
+        if run_len >= min_run {
             out.push(run_len as u8);
             out.push(data[i]);
             i += run_len;
         } else {
             let start_lit = i;
-            let mut lit_count = 0;
-            while i < n && lit_count < 127 {
-                if i + 1 < n && data[i] == data[i + 1] {
+            i += run_len;
+            while i < n && i - start_lit < 127 {
+                if i + min_run <= n && data[i + 1..i + min_run].iter().all(|&b| b == data[i]) {
                     break;
                 }
-                lit_count += 1;
                 i += 1;
             }
-            out.push(0x80 | (lit_count as u8));
-            out.extend_from_slice(&data[start_lit..start_lit + lit_count]);
+            out.push(0x80 | (i - start_lit) as u8);
+            out.extend_from_slice(&data[start_lit..i]);
         }
     }
     out
@@ -354,15 +388,30 @@ pub fn inspect_image_header(header: &[u8], image_size: usize) -> Option<ImageInf
                     });
                 }
             } else if cf == 10 {
-                let expected = 4 + PALETTE_BYTES_I8 + usize::from(width) * usize::from(height);
-                if image_size == expected {
-                    return Some(ImageInfo {
-                        format: ImageFormatKind::Lvgl8I8,
-                        width,
-                        height,
-                        stride: width,
-                    });
-                }
+                let size = PALETTE_BYTES_I8 + usize::from(width) * usize::from(height);
+                // Check both words before falling back to plain I8. A compressed
+                // image can have the same total length as an uncompressed one.
+                let format = if header.len() >= RLE_HEADER_BYTES_V8
+                    && header[4..8] == RLE_MAGIC_V8.to_le_bytes()
+                    && header[8..12] == ((size as u32) << 4 | 1).to_le_bytes()
+                {
+                    let encoded = image_size.checked_sub(RLE_HEADER_BYTES_V8)?;
+                    let valid_size = 2 * size.div_ceil(127)..=2 * size;
+                    if val & 0x3ff != 10 || !valid_size.contains(&encoded) {
+                        return None;
+                    }
+                    ImageFormatKind::Lvgl8I8Rle
+                } else if image_size == 4 + size {
+                    ImageFormatKind::Lvgl8I8
+                } else {
+                    return None;
+                };
+                return Some(ImageInfo {
+                    format,
+                    width,
+                    height,
+                    stride: width,
+                });
             }
         }
     }
@@ -421,8 +470,8 @@ fn parse_jpeg_dimensions(data: &[u8]) -> Option<(u16, u16)> {
     None
 }
 
-fn validate_rle_payload(data: &[u8], info: ImageInfo) -> Result<(), String> {
-    if !info.format.is_rle() {
+fn validate_lvgl9_rle_payload(data: &[u8], info: ImageInfo) -> Result<(), String> {
+    if !info.format.is_rle() || info.format == ImageFormatKind::Lvgl8I8Rle {
         return Ok(());
     }
     let expanded = data.get(20..24).ok_or("truncated RLE header")?;
@@ -442,7 +491,7 @@ fn validate_rle_payload(data: &[u8], info: ImageInfo) -> Result<(), String> {
 
 pub fn decode_to_rgba(data: &[u8]) -> Result<(ImageInfo, RgbaImage), String> {
     let info = inspect_image(data).ok_or_else(|| "Not a recognized image format".to_string())?;
-    validate_rle_payload(data, info)?;
+    validate_lvgl9_rle_payload(data, info)?;
 
     match info.format {
         ImageFormatKind::Png | ImageFormatKind::Jpeg => {
@@ -496,14 +545,22 @@ pub fn decode_to_rgba(data: &[u8]) -> Result<(ImageInfo, RgbaImage), String> {
             Ok((info, img))
         }
 
-        ImageFormatKind::Lvgl8I8 => {
+        ImageFormatKind::Lvgl8I8 | ImageFormatKind::Lvgl8I8Rle => {
             let w = usize::from(info.width);
             let h = usize::from(info.height);
+            let expanded;
+            let payload = if info.format.is_rle() {
+                expanded =
+                    unpack_lvgl8_rle(&data[RLE_HEADER_BYTES_V8..], PALETTE_BYTES_I8 + w * h)?;
+                &expanded[..]
+            } else {
+                &data[4..]
+            };
+            let (palette_bytes, px_data) = payload.split_at(PALETTE_BYTES_I8);
             let mut palette = [[0u8; 4]; 256];
-            for (idx, entry) in data[4..1028].as_chunks::<4>().0.iter().enumerate() {
+            for (idx, entry) in palette_bytes.as_chunks::<4>().0.iter().enumerate() {
                 palette[idx] = [entry[2], entry[1], entry[0], entry[3]];
             }
-            let px_data = &data[1028..];
             let mut img = RgbaImage::new(info.width as u32, info.height as u32);
             for y in 0..h {
                 for x in 0..w {
@@ -823,7 +880,7 @@ pub fn encode_png_to_template_with_filter(
 
     let template_info =
         inspect_image(template).ok_or_else(|| "unsupported image template format".to_string())?;
-    validate_rle_payload(template, template_info)?;
+    validate_lvgl9_rle_payload(template, template_info)?;
 
     let width = u32::from(template_info.width);
     let height = u32::from(template_info.height);
@@ -894,7 +951,15 @@ pub fn encode_png_to_template_with_filter(
             })
         }
 
-        ImageFormatKind::Lvgl8I8 => {
+        ImageFormatKind::Lvgl8I8 | ImageFormatKind::Lvgl8I8Rle => {
+            // Validate the complete run stream and retain the original packing
+            // when exporting and reimporting an unchanged image.
+            if template_info.format.is_rle() && image == decode_to_rgba(template)?.1 {
+                return Ok(EncodedImage {
+                    bytes: template.to_vec(),
+                    lossy_quantization: false,
+                });
+            }
             let rgba = image.into_raw();
             let (colors, counts) = unique_colors(&rgba)?;
             let (palette, lookup, lossy) = if colors.len() <= 256 {
@@ -923,6 +988,13 @@ pub fn encode_png_to_template_with_filter(
             let px_start = 4 + PALETTE_BYTES_I8;
             for (i, pixel) in rgba.as_chunks::<4>().0.iter().enumerate() {
                 out[px_start + i] = lookup[&pixel_color(pixel)];
+            }
+            if template_info.format.is_rle() {
+                // N67 keeps pairs in literal runs and compresses the palette too.
+                let compressed = rle_compress_with_min_run(&out[4..], 3);
+                out.clear();
+                out.extend_from_slice(&template[..RLE_HEADER_BYTES_V8]);
+                out.extend_from_slice(&compressed);
             }
             Ok(EncodedImage {
                 bytes: out,
@@ -1429,6 +1501,109 @@ mod tests {
         cursor.into_inner()
     }
 
+    // Reference N67 packing for two BGRA colors, 254 empty entries and four indices.
+    fn lvgl8_rle_template() -> Vec<u8> {
+        let mut data = vec![
+            10, 8, 64, 0, 0xe0, 0x21, 0xa5, 0x5a, 0x41, 0x40, 0, 0, 0x88, 30, 20, 10, 255, 60, 50,
+            40, 128,
+        ];
+        data.extend([127, 0].repeat(8));
+        data.extend([0x84, 0, 1, 1, 0]);
+        data
+    }
+
+    #[test]
+    fn lvgl8_i8_rle_preview_thumbnail_and_png_round_trip() {
+        let template = lvgl8_rle_template();
+        let info = ImageInfo {
+            format: ImageFormatKind::Lvgl8I8Rle,
+            width: 2,
+            height: 2,
+            stride: 2,
+        };
+        assert!(info.format.is_rle());
+        assert_eq!(
+            inspect_image_header(&template[..12], template.len()),
+            Some(info)
+        );
+        let (actual, png) = decode_image_png(&template).unwrap();
+        assert_eq!(actual, info);
+        let first = image::Rgba([10, 20, 30, 255]);
+        let second = image::Rgba([40, 50, 60, 128]);
+        let expected = RgbaImage::from_fn(2, 2, |x, y| if x == y { first } else { second });
+        assert_eq!(decode_to_rgba(&png).unwrap().1, expected);
+        let (actual, thumb) = decode_i8_thumbnail_reader(&template[..], template.len(), 1).unwrap();
+        assert_eq!(actual, info);
+        assert_eq!(decode_to_rgba(&thumb).unwrap().1.dimensions(), (1, 1));
+
+        // The same pixels can use different valid packets on the device.
+        let mut alternate = template[..template.len() - 5].to_vec();
+        alternate.extend([1, 0, 2, 1, 1, 0]);
+        assert_eq!(
+            encode_png_to_template(&png, &alternate, false).unwrap(),
+            alternate
+        );
+
+        let replacement = image::Rgba([11, 22, 33, 192]);
+        let edited = RgbaImage::from_fn(2, 2, |x, y| if x == y { second } else { replacement });
+        let encoded =
+            encode_png_to_template_detailed(&png_bytes(edited.clone()), &template, false).unwrap();
+        assert!(!encoded.lossy_quantization);
+        assert_eq!(encoded.bytes[..12], template[..12]);
+        assert_eq!(&encoded.bytes[13..17], &[33, 22, 11, 192]);
+        assert!(encoded.bytes.ends_with(&[0x84, 1, 0, 0, 1]));
+        assert_eq!(decode_to_rgba(&encoded.bytes).unwrap(), (info, edited));
+    }
+
+    #[test]
+    fn lvgl8_i8_distinguishes_plain_and_compressed_images_of_equal_length() {
+        let mut compressed = lvgl8_rle_template()[..12].to_vec();
+        compressed.extend([18, 0]);
+        for chunk in [0u8; 1010].chunks(127) {
+            compressed.push(0x80 | chunk.len() as u8);
+            compressed.extend_from_slice(chunk);
+        }
+        let mut plain = compressed[..4].to_vec();
+        plain.resize(4 + PALETTE_BYTES_I8 + 4, 0);
+        assert_eq!(compressed.len(), plain.len());
+        let (info, expected) = decode_to_rgba(&plain).unwrap();
+        assert_eq!(info.format, ImageFormatKind::Lvgl8I8);
+        let (info, actual) = decode_to_rgba(&compressed).unwrap();
+        assert_eq!(info.format, ImageFormatKind::Lvgl8I8Rle);
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn lvgl8_i8_rle_rejects_invalid_headers_and_runs() {
+        let template = lvgl8_rle_template();
+        let png = png_bytes(RgbaImage::new(2, 2));
+        assert!(inspect_image_header(&template[..11], template.len()).is_none());
+        assert!(inspect_image_header(&template[..12], 12).is_none());
+        for offset in [1, 4, 8, 9] {
+            let mut invalid = template.clone();
+            invalid[offset] ^= 1;
+            assert!(inspect_image(&invalid).is_none());
+        }
+        for tail in [
+            &[0, 0, 4, 0][..],      // zero repeat
+            &[0x80, 4, 0],          // zero literal
+            &[4],                   // missing repeated byte
+            &[0x84, 0, 1, 1],       // truncated literal
+            &[3, 0],                // short expansion
+            &[5, 0],                // overlong repeat
+            &[0x85, 0, 1, 1, 0, 0], // overlong literal
+            &[4, 0, 1, 0],          // trailing run
+        ] {
+            let mut invalid = template[..template.len() - 5].to_vec();
+            invalid.extend_from_slice(tail);
+            assert!(decode_to_rgba(&invalid).is_err(), "{tail:?}");
+            assert!(
+                encode_png_to_template(&png, &invalid, true).is_err(),
+                "{tail:?}"
+            );
+        }
+    }
+
     #[test]
     fn template_free_argb8888_preserves_dimensions_native_bgra_and_alpha() {
         let image = RgbaImage::from_fn(301, 2, |x, y| {
@@ -1606,6 +1781,7 @@ mod tests {
             template.resize(4 + payload_bytes, 0);
             templates.push(template);
         }
+        templates.push(lvgl8_rle_template());
         templates.push(same_size.clone());
         let mut jpeg = Cursor::new(Vec::new());
         DynamicImage::ImageRgba8(RgbaImage::from_pixel(2, 2, pixel))
@@ -1874,11 +2050,20 @@ mod tests {
         DynamicImage::ImageRgba8(image)
             .write_to(&mut cursor, ImageFormat::Png)
             .unwrap();
-        assert!(encode_png_to_template(cursor.get_ref(), &template, false).is_err());
-        let quantized =
-            encode_png_to_template_detailed(&cursor.into_inner(), &template, true).unwrap();
-        assert!(quantized.lossy_quantization);
-        assert_eq!(inspect_image(&quantized.bytes).unwrap().width, 257);
+        let mut v8 = (10u32 | (257 << 10) | (1 << 21)).to_le_bytes().to_vec();
+        v8.extend_from_slice(&RLE_MAGIC_V8.to_le_bytes());
+        v8.extend_from_slice(&((1281u32 << 4) | 1).to_le_bytes());
+        v8.extend([127, 0].repeat(10));
+        v8.extend([11, 0]);
+        for template in [template, v8] {
+            assert!(encode_png_to_template(cursor.get_ref(), &template, false).is_err());
+            let quantized =
+                encode_png_to_template_detailed(cursor.get_ref(), &template, true).unwrap();
+            assert!(quantized.lossy_quantization);
+            let (info, decoded) = decode_to_rgba(&quantized.bytes).unwrap();
+            assert_eq!(Some(info), inspect_image(&template));
+            assert_eq!(decoded.dimensions(), (257, 1));
+        }
     }
 
     #[test]

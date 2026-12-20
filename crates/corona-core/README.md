@@ -2,7 +2,8 @@
 
 Shared Rust implementation for the AstroBox Corona editor and the native `corona` CLI.
 
-- Inspect OTA ZIP/JAR archives containing `vela_resource.bin` or `app.bin`, or raw ROMFS images.
+- Inspect OTA ZIP/JAR archives containing `vela_resource.bin` or `app.bin`, raw ROMFS images, and Band 9 Pro ZZ full OTAs.
+- Resolve named EGMI images from N67 firmware and convert plain or RLE LVGL 8 I8 templates. Use `firmware::resource_source` and `firmware::resource_path` to translate indexed paths and device paths.
 - Inspect and convert supported LVGL, PNG and JPEG images using firmware originals as templates.
 - Build and strictly parse CRPack v1 archives.
 - Build declarative icon themes against multiple independently fingerprinted firmwares.
@@ -31,7 +32,7 @@ Targets can explicitly exclude a shared role with a nonblank reason in `excluded
 
 Native project firmware reads are limited to 512 MiB, config files to 1 MiB, and assets/original conversion templates to 64 MiB per file and in aggregate per prepared target. Special-file inputs are rejected; Unix reads avoid blocking on FIFOs.
 
-`FirmwareIndex::visit_file_bytes` preflights all requested paths and byte budgets, deduplicates and visits them in physical order through a single compressed stream, releasing each buffer after its callback. Project preparation uses this batch path while individual browser reads remain lazy. `prepare_target_with_progress` exposes callback progress without writing to stderr from the shared core.
+`FirmwareIndex::visit_file_bytes` preflights all requested paths and byte budgets, deduplicates and visits them in physical order through a single compressed stream, releasing each buffer after its callback. Project preparation uses this batch path. ROMFS browser reads remain lazy. ZZ imports retain named images and loose files under `/system/image/` in memory, with 16 MiB per ZIP member and 128 MiB total expansion limits. `prepare_target_with_progress` exposes callback progress without writing to stderr from the shared core.
 
 Raster decoding is capped at 16 megapixels before allocation. RLE expansion must cover the indexed dimensions, fit the 64 MiB payload budget and complete the declared expansion; bounded vendor padding is allowed.
 

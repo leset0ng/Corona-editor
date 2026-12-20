@@ -7,7 +7,7 @@ use base64::engine::general_purpose::STANDARD;
 use serde_json::Value;
 
 use crate::crpack::{self, Mapping, PackOptions, QuickappIcon};
-use crate::firmware::{BrowserEntry, FirmwareIndex};
+use crate::firmware::{BrowserEntry, FirmwareIndex, resource_path, resource_source};
 use crate::lvgl;
 use corona_core::{app_icons, runtime};
 
@@ -543,6 +543,7 @@ struct UiSnapshot {
     can_redo: bool,
     file_count: usize,
     image_count: usize,
+    browser_root: &'static str,
     current_dir: String,
     search_query: String,
     filter_mode: ResourceFilter,
@@ -566,6 +567,7 @@ struct UiSnapshot {
     apps_expanded: bool,
     backgrounds: BackgroundsDraft,
     calendar: CalendarDraft,
+    calendar_bg_size: u16,
     calendar_bg_preview_uri: Option<String>,
     calendar_image_previews: BTreeMap<String, String>,
     replacement_sizes: BTreeMap<String, usize>,
@@ -585,35 +587,48 @@ struct UiSnapshot {
     error: Option<String>,
 }
 
+fn browser_root(state: &UiState) -> &'static str {
+    if state
+        .firmware
+        .as_ref()
+        .is_some_and(|fw| fw.directory_exists("system/image"))
+    {
+        "/"
+    } else {
+        "/resource/"
+    }
+}
+
+fn browsing_status(state: &UiState) -> String {
+    if state.current_dir.is_empty() {
+        "已返回资源根目录。".into()
+    } else {
+        format!("正在浏览 {}{}/", browser_root(state), state.current_dir)
+    }
+}
+
 fn snapshot(state: &mut UiState) -> UiSnapshot {
     let (file_count, image_count, entries, hidden_entries) = if let Some(firmware) = &state.firmware
     {
         let total_files = firmware.file_count();
         let total_images = firmware.image_count();
         let is_images_only = state.filter_mode == ResourceFilter::Images;
+        let query = state.search_query.trim();
+        let query = resource_path(query).unwrap_or(query).to_lowercase();
 
         let (entries, hidden_entries) = match state.filter_mode {
             ResourceFilter::Replaced => {
-                let query = state.search_query.trim().to_lowercase();
                 let mut list = Vec::new();
                 for file in firmware.files() {
                     let path = &file.path;
                     let Some(bytes) = resource_replacement(state, path) else {
                         continue;
                     };
-                    if !query.is_empty()
-                        && !path.to_lowercase().contains(&query)
-                        && !path
-                            .rsplit('/')
-                            .next()
-                            .is_some_and(|name| name.to_lowercase().contains(&query))
-                    {
+                    if !query.is_empty() && !path.to_lowercase().contains(&query) {
                         continue;
                     }
-                    let original = firmware.file(path);
-                    let image =
-                        lvgl::inspect_i8(bytes).or_else(|| original.and_then(|file| file.image));
-                    let name = path.rsplit('/').next().unwrap_or(path.as_str()).to_string();
+                    let image = lvgl::inspect_image(bytes).or(file.image);
+                    let name = resource_file_name(path);
                     list.push(BrowserEntry {
                         name,
                         path: path.clone(),
@@ -659,7 +674,6 @@ fn snapshot(state: &mut UiState) -> UiSnapshot {
                     let hidden = all.len().saturating_sub(MAX_VISIBLE_ENTRIES);
                     (all.into_iter().take(MAX_VISIBLE_ENTRIES).collect(), hidden)
                 } else {
-                    let query = state.search_query.trim().to_lowercase();
                     let all = firmware
                         .files()
                         .iter()
@@ -668,19 +682,9 @@ fn snapshot(state: &mut UiState) -> UiSnapshot {
                                 return false;
                             }
                             file.path.to_lowercase().contains(&query)
-                                || file
-                                    .path
-                                    .rsplit('/')
-                                    .next()
-                                    .is_some_and(|name| name.to_lowercase().contains(&query))
                         })
                         .map(|file| BrowserEntry {
-                            name: file
-                                .path
-                                .rsplit('/')
-                                .next()
-                                .unwrap_or(&file.path)
-                                .to_string(),
+                            name: resource_file_name(&file.path),
                             path: file.path.clone(),
                             is_directory: false,
                             size: file.size,
@@ -776,6 +780,7 @@ fn snapshot(state: &mut UiState) -> UiSnapshot {
         }
     });
     let selected_template_image = selected.is_some_and(|file| file.image.is_some());
+    let calendar_path = calendar_background_path(state);
 
     UiSnapshot {
         firmware_name: state.firmware_name.clone(),
@@ -821,6 +826,7 @@ fn snapshot(state: &mut UiState) -> UiSnapshot {
         can_redo: !state.redo_stack.is_empty(),
         file_count,
         image_count,
+        browser_root: browser_root(state),
         current_dir: state.current_dir.clone(),
         search_query: state.search_query.clone(),
         filter_mode: state.filter_mode,
@@ -885,13 +891,14 @@ fn snapshot(state: &mut UiState) -> UiSnapshot {
             }
             previews
         },
-        calendar_bg_preview_uri: {
-            let p67 = "app/perpetual_calendar/calendar_background_icon.bin";
-            let b11 = "app/perpetual_calendar/launcher_icon.bin";
-            resource_replacement(state, p67)
-                .or_else(|| resource_replacement(state, b11))
-                .and_then(|bytes| preview_from_bytes(bytes).0)
-        },
+        calendar_bg_size: calendar_background_size(calendar_path),
+        calendar_bg_preview_uri: if calendar_path == CALENDAR_N67 {
+            resource_replacement(state, CALENDAR_N67)
+        } else {
+            resource_replacement(state, CALENDAR_BACKGROUND)
+                .or_else(|| resource_replacement(state, CALENDAR_LAUNCHER))
+        }
+        .and_then(|bytes| preview_from_bytes(bytes).0),
         replacement_sizes: state
             .firmware
             .as_ref()
@@ -998,7 +1005,8 @@ async fn process_click(event_id: &str) {
             state.custom_draft.bytes = None;
             state.custom_draft.upload_name.clear();
             cache_custom_preview(&mut state);
-            state.status = "模板已从草稿移除；请重新选择 PNG/BIN。现有文件保持不变。".into();
+            state.status =
+                "模板已从草稿移除；请重新选择 PNG、BIN 或 RLE。现有文件保持不变。".into();
             drop(state);
             render_current();
         }
@@ -1511,11 +1519,7 @@ async fn process_click(event_id: &str) {
                 } else {
                     state.current_dir.clear();
                 }
-                state.status = if state.current_dir.is_empty() {
-                    "已返回资源根目录。".into()
-                } else {
-                    format!("正在浏览 /resource/{}/", state.current_dir)
-                };
+                state.status = browsing_status(&state);
                 state.error = None;
             }
             render_current();
@@ -1585,11 +1589,7 @@ async fn process_click(event_id: &str) {
                     }
                     state.selected_path = None;
                     state.preview_uri = None;
-                    state.status = if path.is_empty() {
-                        "已返回资源根目录。".into()
-                    } else {
-                        format!("正在浏览 /resource/{path}/")
-                    };
+                    state.status = browsing_status(&state);
                     state.error = None;
                 }
             }
@@ -1778,7 +1778,7 @@ fn change_custom_target(state: &mut UiState, value: String, member: bool) -> boo
         cache_custom_preview(state);
     }
     if invalidated {
-        let feedback = "模板已改变，已取消暂存文件。请重新选择 PNG 进行转换，或重新选择 BIN / 原始文件；当前已保存文件未更改。".to_string();
+        let feedback = "模板已改变，已取消暂存文件。请重新选择 PNG 进行转换，或重新选择 BIN、RLE 或原始文件；当前已保存文件未更改。".to_string();
         state.custom_draft.feedback = Some(feedback.clone());
         state.status = feedback;
         state.error = None;
@@ -2121,7 +2121,7 @@ fn import_confirmation(state: &UiState) -> String {
         let missing = state
             .mappings
             .iter()
-            .filter_map(|rule| rule.source.strip_prefix("/resource/"))
+            .filter_map(|rule| resource_path(&rule.source))
             .filter(|path| {
                 if path.ends_with('/') {
                     !firmware.directory_exists(path.trim_end_matches('/'))
@@ -2469,7 +2469,7 @@ fn export_assets(state: &UiState) -> Result<ExportAssets, String> {
 }
 
 fn rule_verification(state: &UiState, rule: &Mapping) -> String {
-    if let Some(path) = rule.source.strip_prefix("/resource/")
+    if let Some(path) = resource_path(&rule.source)
         && let Some(firmware) = &state.firmware
         && (firmware.file(path).is_some() || firmware.directory_exists(path.trim_end_matches('/')))
     {
@@ -2510,9 +2510,17 @@ fn original_template(state: &UiState, path: &str) -> Option<Arc<Vec<u8>>> {
     })
 }
 
+// LVGL drive prefixes are not part of the absolute source stored in CRPack.
+fn mapping_source(source: &str) -> &str {
+    source
+        .strip_prefix("S:")
+        .filter(|_| resource_path(source).is_some())
+        .unwrap_or(source)
+}
+
 fn draft_destination(draft: &CustomDraft) -> String {
     if draft.destination.is_empty() {
-        runtime::destination(&draft.source)
+        runtime::destination(mapping_source(&draft.source))
     } else {
         draft.destination.clone()
     }
@@ -2688,7 +2696,7 @@ fn commit_custom_rule(state: &mut UiState) -> Result<(), String> {
     let draft = &state.custom_draft;
     let destination = draft_destination(draft);
     let mapping = Mapping {
-        source: draft.source.clone(),
+        source: mapping_source(&draft.source).into(),
         destination: destination.clone(),
     };
     // Generic editor never accepts application pseudo-keys; they have dedicated cards.
@@ -2727,7 +2735,7 @@ fn commit_custom_rule(state: &mut UiState) -> Result<(), String> {
         && draft.bytes.is_none()
         && destination_bytes(state, &destination).is_none()
     {
-        return Err("请先选择 PNG/BIN 或原始文件，再添加规则。".into());
+        return Err("请先选择 PNG、BIN、RLE 或原始文件，再添加规则。".into());
     }
     let bytes_size = draft.bytes.as_ref().map_or_else(
         || destination_bytes(state, &path).map_or(0, <[u8]>::len),
@@ -2833,7 +2841,8 @@ fn edit_custom_member(state: &mut UiState, index: usize, path: &str) {
     cache_custom_preview(state);
 }
 
-fn custom_upload_path(draft: &CustomDraft, name: &str, input: &[u8], mode: CustomPick) -> String {
+fn custom_upload_path(state: &UiState, name: &str, input: &[u8], mode: CustomPick) -> String {
+    let draft = &state.custom_draft;
     let destination = draft_destination(draft);
     if !destination.ends_with('/') {
         return destination;
@@ -2845,12 +2854,23 @@ fn custom_upload_path(draft: &CustomDraft, name: &str, input: &[u8], mode: Custo
     let png = matches!(mode, CustomPick::Image)
         && (file_extension(&leaf).as_deref() == Some("png")
             || input.starts_with(b"\x89PNG\r\n\x1a\n"));
-    let leaf = if png {
-        png_file_name(&leaf).trim_end_matches(".png").to_string() + ".bin"
-    } else {
-        leaf
-    };
-    format!("{destination}{leaf}")
+    if !png {
+        return format!("{destination}{leaf}");
+    }
+    let stem = resource_stem(&leaf);
+    if mapping_source(&draft.source).starts_with("/system/image/") {
+        let rle = format!("{destination}{stem}.rle");
+        if destination_bytes(state, &rle).is_some()
+            || draft
+                .template
+                .as_ref()
+                .and_then(|bytes| lvgl::inspect_image(bytes))
+                .is_some_and(|info| info.format.is_rle())
+        {
+            return rle;
+        }
+    }
+    format!("{destination}{stem}.bin")
 }
 
 fn delete_custom_rule(state: &mut UiState, index: usize) {
@@ -2927,7 +2947,7 @@ fn prepare_custom_upload(
     let draft = &state.custom_draft;
     // Predict directory member paths before conversion, so imported originals
     // remain the default template even when PNG selection supplies the filename.
-    let path = custom_upload_path(draft, name, input, mode);
+    let path = custom_upload_path(state, name, input, mode);
     if matches!(mode, CustomPick::Template) {
         app_icons::inspect_bin(input)?;
         validate_icon_budget(
@@ -2996,8 +3016,8 @@ async fn begin_custom_pick(mode: CustomPick) {
         psys_host::dialog::FilterConfig {
             multiple: false,
             extensions: match mode {
-                CustomPick::Image => vec!["png".into(), "bin".into()],
-                CustomPick::Template => vec!["bin".into()],
+                CustomPick::Image => vec!["png".into(), "bin".into(), "rle".into()],
+                CustomPick::Template => vec!["bin".into(), "rle".into()],
                 CustomPick::Raw => Vec::new(),
             },
             default_directory: String::new(),
@@ -3021,7 +3041,8 @@ async fn begin_custom_pick(mode: CustomPick) {
                         // rather than presenting a template that did not produce the output.
                         state.custom_draft.bytes = None;
                         state.custom_draft.upload_name.clear();
-                        state.status = "模板已暂存；请选择 PNG/BIN 后保存。模板本身不导出。".into();
+                        state.status =
+                            "模板已暂存；请选择 PNG、BIN 或 RLE 后保存。模板本身不导出。".into();
                     } else {
                         state.custom_draft.bytes = Some(bytes);
                         state.custom_draft.template = template;
@@ -3029,14 +3050,10 @@ async fn begin_custom_pick(mode: CustomPick) {
                         if state.custom_draft.destination.ends_with('/')
                             && state.custom_draft.asset_path.is_empty()
                         {
-                            state.custom_draft.asset_path = custom_upload_path(
-                                &state.custom_draft,
-                                &picked.name,
-                                &picked.data,
-                                mode,
-                            );
+                            state.custom_draft.asset_path =
+                                custom_upload_path(&state, &picked.name, &picked.data, mode);
                         }
-                        state.status = "文件已暂存；PNG 已转换，BIN/原始文件逐字节保留。点击添加/保存规则生效。".into();
+                        state.status = "文件已暂存；PNG 已转换，BIN、RLE 和原始文件逐字节保留。点击添加/保存规则生效。".into();
                     }
                     cache_custom_preview(&mut state);
                     state.custom_draft.feedback = None;
@@ -3417,7 +3434,8 @@ async fn begin_calendar_bg_pick() {
         let mut state = lock_state();
         state.begin_busy(BusyKind::Background);
         state.error = None;
-        state.status = "等待选择 112×112 日历底图（支持 PNG / BIN）…".into();
+        let size = calendar_background_size(calendar_background_path(&state));
+        state.status = format!("等待选择 {size}×{size} 日历底图（支持 PNG / BIN）…");
     }
     render_current();
     let picked = psys_host::dialog::pick_file(
@@ -3451,7 +3469,7 @@ async fn begin_calendar_bg_pick() {
             let is_png =
                 name.to_lowercase().ends_with(".png") || bytes.starts_with(b"\x89PNG\r\n\x1a\n");
             let encoded_bytes = if is_png {
-                match lvgl::encode_png_argb8888(&bytes) {
+                match encode_calendar_png(&state, &bytes) {
                     Ok(enc) => enc.bytes,
                     Err(e) => {
                         state.error = Some(format!("底图 PNG 转换失败：{e}"));
@@ -3478,36 +3496,58 @@ async fn begin_calendar_bg_pick() {
 
 const CALENDAR_BACKGROUND: &str = "app/perpetual_calendar/calendar_background_icon.bin";
 const CALENDAR_LAUNCHER: &str = "app/perpetual_calendar/launcher_icon.bin";
+const CALENDAR_N67: &str = "system/image/launcher/calendar_icon.bin";
 
 fn calendar_background_path(state: &UiState) -> &'static str {
-    // Native Hook uses launcher_icon on Band 11; p67 uses calendar_background_icon.
-    // Prefer actual firmware inventory, then explicit existing rules/target metadata.
+    // Prefer actual firmware inventory, then existing rules/target metadata.
     if let Some(firmware) = &state.firmware {
-        if firmware
-            .files()
-            .iter()
-            .any(|file| file.path == CALENDAR_LAUNCHER)
-        {
-            return CALENDAR_LAUNCHER;
-        }
-        if firmware
-            .files()
-            .iter()
-            .any(|file| file.path == CALENDAR_BACKGROUND)
-        {
-            return CALENDAR_BACKGROUND;
+        for path in [CALENDAR_N67, CALENDAR_LAUNCHER, CALENDAR_BACKGROUND] {
+            if firmware.file(path).is_some() {
+                return path;
+            }
         }
     }
-    if state
+    let mut paths = state
         .mappings
         .iter()
-        .any(|rule| rule.source == format!("/resource/{CALENDAR_LAUNCHER}"))
-        || state.target.contains("band-11")
+        .filter_map(|rule| resource_path(&rule.source));
+    if state.target.contains("band-9-pro")
+        || paths.clone().any(|path| {
+            path == CALENDAR_N67 || (path.ends_with('/') && CALENDAR_N67.starts_with(path))
+        })
     {
+        CALENDAR_N67
+    } else if state.target.contains("band-11") || paths.any(|path| path == CALENDAR_LAUNCHER) {
         CALENDAR_LAUNCHER
     } else {
         CALENDAR_BACKGROUND
     }
+}
+
+fn calendar_background_size(path: &str) -> u16 {
+    if path == CALENDAR_N67 { 96 } else { 112 }
+}
+
+fn encode_calendar_png(state: &UiState, png: &[u8]) -> Result<lvgl::EncodedImage, String> {
+    if calendar_background_path(state) != CALENDAR_N67 {
+        return lvgl::encode_png_argb8888(png);
+    }
+    let original = match &state.firmware {
+        Some(firmware) => firmware.file_bytes(CALENDAR_N67)?,
+        None => None,
+    };
+    let template = original
+        .as_ref()
+        .map(|bytes| bytes.as_slice())
+        .or_else(|| resource_replacement(state, CALENDAR_N67))
+        .ok_or("请先加载手环 9 Pro 固件或导入原始日历底图 BIN。")?;
+    runtime::encode(
+        png,
+        Some(template),
+        false,
+        state.allow_quantize,
+        state.resize_filter,
+    )
 }
 
 fn workbench_asset_bytes(state: &UiState) -> usize {
@@ -3536,25 +3576,27 @@ fn workbench_asset_bytes(state: &UiState) -> usize {
 fn commit_calendar_background(state: &mut UiState, bytes: Vec<u8>) -> Result<(), String> {
     validate_icon_budget(bytes.len(), 0, 0, false)?;
     let info = app_icons::inspect_bin(&bytes)?;
-    if info.width != 112 || info.height != 112 {
-        return Err("日历底图必须为 112×112。".into());
-    }
     let path = calendar_background_path(state);
-    let destination = resource_destination(state, path);
+    let size = calendar_background_size(path);
+    if info.width != size || info.height != size {
+        return Err(format!("日历底图必须为 {size}×{size}。"));
+    }
+    if path == CALENDAR_N67 && info.format != lvgl::ImageFormatKind::Lvgl8I8 {
+        return Err("手环 9 Pro 日历底图需要 LVGL v8 I8 格式的 BIN。".into());
+    }
+    let mapped = mapped_resource_destination(state, path);
+    let destination = mapped.as_deref().unwrap_or(path);
     validate_icon_budget(
         bytes.len(),
         workbench_asset_bytes(state),
-        destination_bytes(state, &destination).map_or(0, <[u8]>::len),
+        destination_bytes(state, destination).map_or(0, <[u8]>::len),
         false,
     )?;
     let mut mappings = state.mappings.clone();
-    let source = format!("/resource/{path}");
-    if !mappings.iter().any(|rule| {
-        rule.source == source || (rule.source.ends_with('/') && source.starts_with(&rule.source))
-    }) {
+    if mapped.is_none() {
         mappings.push(Mapping {
-            source,
-            destination,
+            source: resource_source(path),
+            destination: path.into(),
         });
     }
     validate_ui_mappings(&mappings)?;
@@ -3581,7 +3623,8 @@ fn commit_calendar_background(state: &mut UiState, bytes: Vec<u8>) -> Result<(),
 fn clear_calendar_background(state: &mut UiState) -> Result<(), String> {
     // Detach only our exact rule. Imported assets and aliases remain authoritative;
     // a directory mapping cannot safely be cleared as one file without an exception.
-    let source = format!("/resource/{}", calendar_background_path(state));
+    let path = calendar_background_path(state);
+    let source = resource_source(path);
     if state
         .mappings
         .iter()
@@ -3591,6 +3634,7 @@ fn clear_calendar_background(state: &mut UiState) -> Result<(), String> {
     }
     push_undo(state);
     state.mappings.retain(|rule| rule.source != source);
+    state.thumbnail_cache.remove(path);
     remove_unreferenced_authored_assets(state);
     Ok(())
 }
@@ -3900,44 +3944,44 @@ fn set_shared_icon_asset(
     }
 }
 
+fn mapped_resource_destination(state: &UiState, path: &str) -> Option<String> {
+    let source = resource_source(path);
+    // Match the device lookup without reordering imported rules. Exact files
+    // override directories, and nested directories override their parents.
+    let (prefix, mapping) = state
+        .mappings
+        .iter()
+        .map(|rule| (mapping_source(&rule.source), rule))
+        .filter(|(prefix, _)| {
+            source == *prefix || (prefix.ends_with('/') && source.starts_with(*prefix))
+        })
+        .max_by_key(|(prefix, _)| prefix.len())?;
+    Some(format!(
+        "{}{}",
+        mapping.destination,
+        &source[prefix.len()..]
+    ))
+}
+
 fn resource_destination(state: &UiState, path: &str) -> String {
-    let source = format!("/resource/{path}");
-    for mapping in &state.mappings {
-        if mapping.source == source {
-            return mapping.destination.clone();
-        }
-        if mapping.source.ends_with('/') && source.starts_with(&mapping.source) {
-            return format!("{}{}", mapping.destination, &source[mapping.source.len()..]);
-        }
-    }
-    path.into()
+    mapped_resource_destination(state, path).unwrap_or_else(|| path.into())
 }
 
 fn resource_replacement<'a>(state: &'a UiState, path: &str) -> Option<&'a [u8]> {
-    let source = format!("/resource/{path}");
     // An unmapped archive asset is not implicitly a firmware replacement.
-    if !state.mappings.iter().any(|mapping| {
-        mapping.source == source
-            || (mapping.source.ends_with('/') && source.starts_with(&mapping.source))
-    }) {
-        return None;
-    }
-    destination_bytes(state, &resource_destination(state, path))
+    destination_bytes(state, &mapped_resource_destination(state, path)?)
 }
 
 fn set_resource_replacement(state: &mut UiState, path: &str, bytes: Vec<u8>) {
     push_undo(state);
-    let destination = resource_destination(state, path);
-    let source = format!("/resource/{path}");
-    if !state.mappings.iter().any(|mapping| {
-        mapping.source == source
-            || (mapping.source.ends_with('/') && source.starts_with(&mapping.source))
-    }) {
+    let destination = mapped_resource_destination(state, path).unwrap_or_else(|| {
         state.mappings.push(Mapping {
-            source,
-            destination: destination.clone(),
+            source: resource_source(path),
+            destination: path.into(),
         });
-    }
+        path.into()
+    });
+    state.thumbnail_cache.remove(path);
     set_shared_icon_asset(state, &destination, bytes.clone(), false);
     state.replacements.insert(destination.clone(), bytes);
     if !state.imported_paths.contains(&destination) {
@@ -4172,7 +4216,6 @@ async fn begin_png_pick() {
                 let (preview_uri, preview_error) = preview_from_bytes(&encoded.bytes);
                 let mut state = lock_state();
                 set_resource_replacement(&mut state, &path, encoded.bytes);
-                state.thumbnail_cache.remove(&path);
                 state.selected_path = Some(path.clone());
                 state.preview_uri = preview_uri;
                 state.clear_busy();
@@ -4259,7 +4302,6 @@ async fn begin_binary_pick() {
         } else {
             let (preview_uri, preview_error) = preview_from_bytes(&picked.data);
             set_resource_replacement(&mut state, &path, picked.data);
-            state.thumbnail_cache.remove(&path);
             state.selected_path = Some(path);
             state.preview_uri = preview_uri;
             state.clear_busy();
@@ -4285,7 +4327,7 @@ fn restore_selected() {
         let Some(path) = state.selected_path.clone() else {
             return;
         };
-        let source = format!("/resource/{path}");
+        let source = resource_source(&path);
         let destination = resource_destination(&state, &path);
         if !state.authored_paths.contains(&destination)
             || !state.mappings.iter().any(|rule| rule.source == source)
@@ -4366,7 +4408,11 @@ fn select_file(path: &str) {
             None
         };
         state.selected_path = Some(path.to_string());
-        state.status = format!("已选择 /resource/{path} · {}", format_bytes(file_size));
+        state.status = format!(
+            "已选择 {} · {}",
+            resource_source(path),
+            format_bytes(file_size)
+        );
         state.error = read_error.clone();
         (bytes, read_error)
     };
@@ -4645,12 +4691,15 @@ fn file_extension(file_name: &str) -> Option<String> {
         .map(|(_, extension)| extension.to_ascii_lowercase())
 }
 
-fn png_file_name(file_name: &str) -> String {
-    let stem = file_name
+fn resource_stem(file_name: &str) -> &str {
+    file_name
         .rsplit_once('.')
         .filter(|(stem, _)| !stem.is_empty())
-        .map_or(file_name, |(stem, _)| stem);
-    format!("{stem}.png")
+        .map_or(file_name, |(stem, _)| stem)
+}
+
+fn png_file_name(file_name: &str) -> String {
+    format!("{}.png", resource_stem(file_name))
 }
 
 fn thumbnail_from_bytes(bytes: &[u8]) -> Option<String> {
@@ -4674,7 +4723,9 @@ fn preview_from_bytes(bytes: &[u8]) -> (Option<String>, Option<String>) {
 
 fn infer_target(file_name: &str) -> String {
     let name = file_name.to_ascii_lowercase();
-    if name.contains("4.100.155") {
+    if name.contains("n67cn_v3.1.190_") {
+        "xiaomi-band-9-pro-3.1.190".into()
+    } else if name.contains("4.100.155") {
         "xiaomi-band-11-4.100.155".into()
     } else if name.contains("4.100.139") {
         "xiaomi-band-11-4.100.139".into()
@@ -5101,12 +5152,17 @@ fn valid_calendar_size(size: u32) -> bool {
     size == 0 || (8..=72).contains(&size)
 }
 
-fn calendar_preview_anchor(x: i32, y: i32, align: crpack::CalendarAlign) -> (u32, u32, String) {
+fn calendar_preview_anchor(
+    side: u32,
+    x: i32,
+    y: i32,
+    align: crpack::CalendarAlign,
+) -> (u32, u32, String) {
     let (left, top, shift) = match align {
         crpack::CalendarAlign::TopLeft => (0, 0, "translate(0%, 0%)"),
-        crpack::CalendarAlign::TopMid => (56, 0, "translate(-50%, 0%)"),
-        crpack::CalendarAlign::TopRight => (112, 0, "translate(-100%, 0%)"),
-        crpack::CalendarAlign::Center => (56, 56, "translate(-50%, -50%)"),
+        crpack::CalendarAlign::TopMid => (side / 2, 0, "translate(-50%, 0%)"),
+        crpack::CalendarAlign::TopRight => (side, 0, "translate(-100%, 0%)"),
+        crpack::CalendarAlign::Center => (side / 2, side / 2, "translate(-50%, -50%)"),
     };
     // Host offsets are unsigned; signed device offsets use the supported transform API.
     (left, top, format!("{shift} translate({x}px, {y}px)"))
@@ -5114,6 +5170,7 @@ fn calendar_preview_anchor(x: i32, y: i32, align: crpack::CalendarAlign) -> (u32
 
 fn build_calendar_studio(state: &UiSnapshot) -> ui::Element {
     let cal = &state.calendar;
+    let side = u32::from(state.calendar_bg_size);
     let enabled = cal.enabled;
 
     let header = ui::Element::new(ui::ElementType::Div, None)
@@ -5150,7 +5207,7 @@ fn build_calendar_studio(state: &UiSnapshot) -> ui::Element {
         .gap(10)
         .child(header)
         .child(text(
-            "112×112 逻辑像素布局预览；宿主字体与设备渲染可能不同，请在设备验证。",
+            &format!("{side}×{side} 布局预览，实际字体以设备为准。"),
             13,
         ));
 
@@ -5542,8 +5599,8 @@ fn build_calendar_studio(state: &UiSnapshot) -> ui::Element {
         "#A0A0A8"
     };
     let mut preview_box = ui::Element::new(ui::ElementType::Div, None)
-        .width(112)
-        .height(112)
+        .width(side)
+        .height(side)
         .relative()
         .bg(canvas_bg)
         .radius(12);
@@ -5555,8 +5612,8 @@ fn build_calendar_studio(state: &UiSnapshot) -> ui::Element {
                 .absolute()
                 .top(0)
                 .left(0)
-                .width(112)
-                .height(112)
+                .width(side)
+                .height(side)
                 .radius(12),
         );
     }
@@ -5566,18 +5623,18 @@ fn build_calendar_studio(state: &UiSnapshot) -> ui::Element {
             .child(
                 ui::Element::new(ui::ElementType::Div, None)
                     .absolute()
-                    .left(56)
+                    .left(side / 2)
                     .top(0)
                     .width(1)
-                    .height(112)
+                    .height(side)
                     .bg(guide_color),
             )
             .child(
                 ui::Element::new(ui::ElementType::Div, None)
                     .absolute()
                     .left(0)
-                    .top(56)
-                    .width(112)
+                    .top(side / 2)
+                    .width(side)
                     .height(1)
                     .bg(guide_color),
             );
@@ -5595,7 +5652,7 @@ fn build_calendar_studio(state: &UiSnapshot) -> ui::Element {
             color,
         } = item
         {
-            let (left, top, shift) = calendar_preview_anchor(*x, *y, *align);
+            let (left, top, shift) = calendar_preview_anchor(side, *x, *y, *align);
             preview_box = preview_box.child(
                 text(&label, if *size == 0 { native_size } else { *size })
                     .absolute()
@@ -5621,7 +5678,7 @@ fn build_calendar_studio(state: &UiSnapshot) -> ui::Element {
             && let Some(path) = context.get(index)
             && let Some(uri) = state.calendar_image_previews.get(path)
         {
-            let (left, top, shift) = calendar_preview_anchor(*x, *y, *align);
+            let (left, top, shift) = calendar_preview_anchor(side, *x, *y, *align);
             preview_box = preview_box.child(
                 ui::Element::new(ui::ElementType::Image, Some(uri))
                     .prop("alt", path)
@@ -5674,7 +5731,13 @@ fn build_calendar_studio(state: &UiSnapshot) -> ui::Element {
                 .disabled_if(state.busy),
         )
         .child(
-            button("选择 112×112 底图", "calendar.pick.bg", "soft", "gray").disabled_if(state.busy),
+            button(
+                &format!("选择 {0}×{0} 底图", state.calendar_bg_size),
+                "calendar.pick.bg",
+                "soft",
+                "gray",
+            )
+            .disabled_if(state.busy),
         )
         .child(button("移除底图规则", "calendar.clear.bg", "ghost", "gray").disabled_if(state.busy))
         .child(test_bar);
@@ -5712,11 +5775,11 @@ fn build_custom_rules(state: &UiSnapshot) -> ui::Element {
         .child(
             ui::Element::new(ui::ElementType::Grid, None)
                 .grid_template_columns("repeat(auto-fit, minmax(min(100%, 150px), 1fr))").gap(8).width_full()
-                .child(button("选择 PNG / BIN", "custom.pick.image", "soft", "accent").disabled_if(state.busy))
+                .child(button("选择 PNG / BIN / RLE", "custom.pick.image", "soft", "accent").disabled_if(state.busy))
                 .child(button("选择原始文件", "custom.pick.raw", "soft", "gray").disabled_if(state.busy))
                 .child(button(if editing { "保存规则" } else { "添加规则" }, "custom.save", "solid", "accent").disabled_if(state.busy)),
         )
-        .child(text("PNG 会转换为 LVGL BIN：新文件默认 v9 ARGB8888，保留原尺寸和透明度。BIN / 原始文件保持字节不变。", 12));
+        .child(text("PNG 按模板转换，无模板时默认使用 LVGL v9 ARGB8888。BIN、RLE 和原始文件保持字节不变。", 12));
     if let Some(bytes) = &draft.bytes {
         content = content.child(badge(
             &format!(
@@ -5813,24 +5876,27 @@ fn build_custom_rules(state: &UiSnapshot) -> ui::Element {
             .child(field("目录内归档文件路径（单文件无需填写）", &draft.asset_path, "custom.asset_path", "custom/icons/home.bin"))
             .child(
                 ui::Element::new(ui::ElementType::Div, None).flex().gap(8)
-                    .child(button("选择原始 BIN 模板", "custom.pick.template", "soft", "gray").disabled_if(state.busy))
+                    .child(button("选择原始 BIN / RLE 模板", "custom.pick.template", "soft", "gray").disabled_if(state.busy))
                     .child(button("不使用模板", "custom.template.clear", "ghost", "gray").disabled_if(state.busy || draft.template.is_none())),
             );
         content = content.child(if let Some(info) = draft.template.as_ref().and_then(|bytes| lvgl::inspect_image(bytes)) {
             text(&format!("原始模板 {}×{} · {}（仅转换，不导出）。选择模板后需重新选择 PNG。", info.width, info.height, info.format.display_name()), 12)
-        } else { text("无模板：PNG 保留尺寸和透明度。导入的受支持 BIN 自动保留不可变原始模板；替换不会改变模板。", 12) });
+        } else { text("无模板时 PNG 保留尺寸和透明度。导入受支持的 BIN 或 RLE 后会保留原始模板，替换不会改变模板。", 12) });
         if custom_conversion_controls_visible(state) {
             content = content.child(build_template_conversion_controls(state));
         }
     }
-    let search = ui::Element::new(ui::ElementType::Input, Some(state.custom_search_query.as_str()))
-        .prop("placeholder", "搜索规则路径或目录内文件…")
-        .prop("size", "2")
-        .prop("variant", "surface")
-        .prop("radius", "medium")
-        .flex_grow(1.0)
-        .on(ui::Event::Change, "custom.search")
-        .on(ui::Event::KeyDown, "custom.search.key");
+    let search = ui::Element::new(
+        ui::ElementType::Input,
+        Some(state.custom_search_query.as_str()),
+    )
+    .prop("placeholder", "搜索规则路径或目录内文件…")
+    .prop("size", "2")
+    .prop("variant", "surface")
+    .prop("radius", "medium")
+    .flex_grow(1.0)
+    .on(ui::Event::Change, "custom.search")
+    .on(ui::Event::KeyDown, "custom.search.key");
     let mut search_row = ui::Element::new(ui::ElementType::Div, None)
         .flex()
         .flex_direction(ui::FlexDirection::Row)
@@ -5840,9 +5906,8 @@ fn build_custom_rules(state: &UiSnapshot) -> ui::Element {
         .child(search)
         .child(button("筛选", "custom.apply-search", "soft", "gray").disabled_if(state.busy));
     if !state.custom_search_query.trim().is_empty() {
-        search_row = search_row.child(
-            button("清空", "custom.clear-search", "ghost", "gray").disabled_if(state.busy),
-        );
+        search_row = search_row
+            .child(button("清空", "custom.clear-search", "ghost", "gray").disabled_if(state.busy));
     }
     content = content.child(search_row);
 
@@ -6450,7 +6515,11 @@ fn build_breadcrumbs(state: &UiSnapshot) -> ui::Element {
     let is_root = state.current_dir.is_empty();
     trail = trail.child(
         button(
-            "resource",
+            if state.browser_root == "/" {
+                "根目录"
+            } else {
+                "resource"
+            },
             "browser.open:",
             if is_root { "soft" } else { "ghost" },
             if is_root { "accent" } else { "gray" },
@@ -6916,7 +6985,7 @@ fn validate_field(event_id: &str, value: &str) -> Result<(), String> {
             if value.trim().is_empty() {
                 return Err("来源路径不能为空。".into());
             }
-            crpack::validate_absolute_source(value)?;
+            crpack::validate_absolute_source(mapping_source(value))?;
             if value.starts_with(app_icons::QUICKAPP_SOURCE_PREFIX)
                 || value == app_icons::CANOPUS_SOURCE
             {
@@ -7465,7 +7534,7 @@ mod tests {
             assert!(!valid_calendar_size(size));
         }
         assert_eq!(
-            calendar_preview_anchor(-112, 112, crpack::CalendarAlign::Center),
+            calendar_preview_anchor(112, -112, 112, crpack::CalendarAlign::Center),
             (
                 56,
                 56,
@@ -7473,11 +7542,15 @@ mod tests {
             )
         );
         assert_eq!(
-            calendar_preview_anchor(0, 0, crpack::CalendarAlign::TopRight).0,
+            calendar_preview_anchor(96, 0, 0, crpack::CalendarAlign::Center).0,
+            48
+        );
+        assert_eq!(
+            calendar_preview_anchor(112, 0, 0, crpack::CalendarAlign::TopRight).0,
             112
         );
         assert_eq!(
-            calendar_preview_anchor(0, 0, crpack::CalendarAlign::TopLeft).0,
+            calendar_preview_anchor(112, 0, 0, crpack::CalendarAlign::TopLeft).0,
             0
         );
     }
@@ -7509,8 +7582,7 @@ mod tests {
         state.custom_draft.upload_name = name.into();
         if state.custom_draft.destination.ends_with('/') && state.custom_draft.asset_path.is_empty()
         {
-            state.custom_draft.asset_path =
-                custom_upload_path(&state.custom_draft, name, input, mode);
+            state.custom_draft.asset_path = custom_upload_path(state, name, input, mode);
         }
         cache_custom_preview(state);
         state.custom_draft.feedback = None;
@@ -8200,6 +8272,170 @@ mod tests {
         assert_eq!(state.mappings.len(), 1);
     }
 
+    const N67_ALARM: &str = "system/image/launcher/alarm.rle";
+
+    #[test]
+    fn n67_exact_replacement_takes_priority_over_imported_parent_rules() {
+        let mut state = UiState::default();
+        for (source, destination, expected) in [
+            ("/system/image/", "all/", "all/launcher/alarm.rle"),
+            ("/system/image/launcher/", "icons/", "icons/alarm.rle"),
+            ("/system/image/launcher/alarm.rle", "clock.rle", "clock.rle"),
+        ] {
+            state.mappings.push(Mapping {
+                source: source.into(),
+                destination: destination.into(),
+            });
+            assert_eq!(resource_destination(&state, N67_ALARM), expected);
+        }
+    }
+
+    #[test]
+    fn n67_replacements_keep_imported_file_and_directory_destinations() {
+        for (source, destination, member) in [
+            (
+                "/system/image/launcher/alarm.rle",
+                "custom/clock.rle",
+                "custom/clock.rle",
+            ),
+            ("/system/image/launcher/", "launcher/", "launcher/alarm.rle"),
+        ] {
+            let mut state = UiState::default();
+            let rules = vec![Mapping {
+                source: source.into(),
+                destination: destination.into(),
+            }];
+            import_assets(
+                &mut state,
+                BTreeMap::from([(member.into(), vec![1])]),
+                rules.clone(),
+                vec![],
+            );
+            assert_eq!(resource_replacement(&state, N67_ALARM), Some(&[1][..]));
+            set_resource_replacement(&mut state, N67_ALARM, vec![2]);
+            let pack = parse_ui_pack(&build_project_pack(&state).unwrap()).unwrap();
+            assert_eq!(pack.mappings, rules);
+            assert_eq!(
+                pack.replacements,
+                BTreeMap::from([(member.into(), vec![2])])
+            );
+        }
+    }
+
+    #[test]
+    fn n67_custom_source_accepts_the_lvgl_drive_and_exports_an_absolute_path() {
+        let mut state = UiState::default();
+        let source = format!("S:/{N67_ALARM}");
+        assert!(validate_field("custom.source", &source).is_ok());
+        assert!(validate_field("custom.source", "S:/data/icon.bin").is_err());
+        state.custom_draft.source = source;
+        stage_custom(&mut state, &[1], "alarm.rle", CustomPick::Raw);
+        commit_custom_rule(&mut state).unwrap();
+        set_resource_replacement(&mut state, N67_ALARM, vec![2]);
+        let pack = parse_ui_pack(&build_project_pack(&state).unwrap()).unwrap();
+        assert_eq!(pack.mappings.len(), 1);
+        assert_eq!(pack.mappings[0].source, format!("/{N67_ALARM}"));
+        assert_eq!(pack.replacements[&pack.mappings[0].destination], vec![2]);
+    }
+
+    #[test]
+    fn n67_calendar_uses_the_launcher_background_and_preserves_imported_assets() {
+        let mut state = UiState::default();
+        state.target = infer_target("miwear.watch.n67cn_v3.1.190_full_77174e6a.bin");
+        assert_eq!(state.target, "xiaomi-band-9-pro-3.1.190");
+        assert_eq!(calendar_background_path(&state), CALENDAR_N67);
+        assert!(commit_calendar_background(&mut state, calendar_bin()).is_err());
+        assert!(state.mappings.is_empty());
+        let mut template = vec![0; 4 + 1024 + 96 * 96];
+        template[..4].copy_from_slice(&(10u32 | (96 << 10) | (96 << 21)).to_le_bytes());
+        commit_calendar_background(&mut state, template.clone()).unwrap();
+        let pack = parse_ui_pack(&build_project_pack(&state).unwrap()).unwrap();
+        assert_eq!(pack.mappings[0].source, format!("/{CALENDAR_N67}"));
+        state.target.clear();
+        import_assets(&mut state, pack.replacements, pack.mappings, vec![]);
+        assert_eq!(calendar_background_path(&state), CALENDAR_N67);
+        assert!(snapshot(&mut state).calendar_bg_preview_uri.is_some());
+        clear_calendar_background(&mut state).unwrap();
+        assert!(state.mappings.is_empty());
+        assert_eq!(state.replacements[CALENDAR_N67], template);
+    }
+
+    #[test]
+    fn n67_real_firmware_image_preview_replace_and_export() {
+        let Some(path) = std::env::var_os("CORONA_TEST_FIRMWARE") else {
+            return;
+        };
+        let firmware = FirmwareIndex::from_firmware(std::fs::read(path).unwrap()).unwrap();
+        if !firmware.directory_exists("system/image") {
+            return;
+        }
+        let mut state = UiState {
+            firmware: Some(firmware),
+            current_dir: "system/image/launcher".into(),
+            filter_mode: ResourceFilter::Images,
+            search_query: format!("S:/{N67_ALARM}"),
+            selected_path: Some(N67_ALARM.into()),
+            ..UiState::default()
+        };
+        assert_eq!(browsing_status(&state), "正在浏览 /system/image/launcher/");
+        let snap = snapshot(&mut state);
+        assert_eq!(snap.entries.len(), 1);
+        assert_eq!(snap.entries[0].name, "alarm.rle");
+        assert!(snap.thumbnail_uris.contains_key(N67_ALARM));
+        assert!(snap.selected_template_image);
+        let info = snap.selected_image.unwrap();
+        assert!(info.format.is_rle());
+        let original = resource_bytes(&state, N67_ALARM).unwrap();
+        assert!(preview_from_bytes(&original).0.is_some());
+        let (_, png) = lvgl::decode_image_png(&calendar_bin()).unwrap();
+        let encoded =
+            runtime::encode(&png, Some(&original), false, true, state.resize_filter).unwrap();
+        assert_ne!(&encoded.bytes, original.as_ref());
+        assert_eq!(lvgl::inspect_image(&encoded.bytes), Some(info));
+        set_resource_replacement(&mut state, N67_ALARM, encoded.bytes.clone());
+        state.filter_mode = ResourceFilter::Replaced;
+        let edited = snapshot(&mut state);
+        assert!(edited.selected_replaced);
+        assert_eq!(edited.firmware_replacement_count, 1);
+        assert_ne!(
+            edited.thumbnail_uris[N67_ALARM],
+            snap.thumbnail_uris[N67_ALARM]
+        );
+        assert!(edited.custom_rules[0].verification.contains("当前固件"));
+        assert_eq!(calendar_background_path(&state), CALENDAR_N67);
+        let calendar = encode_calendar_png(&state, &png).unwrap();
+        commit_calendar_background(&mut state, calendar.bytes).unwrap();
+        let pack = parse_ui_pack(&build_project_pack(&state).unwrap()).unwrap();
+        assert_eq!(pack.mappings[0].source, format!("/{N67_ALARM}"));
+        assert_eq!(pack.mappings[1].source, format!("/{CALENDAR_N67}"));
+        assert_eq!(pack.replacements[N67_ALARM], encoded.bytes);
+        import_assets(&mut state, pack.replacements, pack.mappings, vec![]);
+        assert!(!import_confirmation(&state).contains("未关联"));
+        assert_eq!(
+            resource_bytes(&state, N67_ALARM).unwrap().as_slice(),
+            encoded.bytes
+        );
+
+        let mut alias = UiState::default();
+        import_assets(
+            &mut alias,
+            BTreeMap::from([("launcher/alarm.rle".into(), original.as_ref().clone())]),
+            vec![Mapping {
+                source: "/system/image/launcher/".into(),
+                destination: "launcher/".into(),
+            }],
+            vec![],
+        );
+        edit_custom_rule(&mut alias, 0);
+        stage_custom(&mut alias, &png, "alarm.png", CustomPick::Image);
+        assert_eq!(alias.custom_draft.asset_path, "launcher/alarm.rle");
+        commit_custom_rule(&mut alias).unwrap();
+        assert_eq!(
+            resource_replacement(&alias, N67_ALARM),
+            Some(encoded.bytes.as_slice())
+        );
+    }
+
     #[test]
     fn custom_editor_rejects_application_keys_and_tracks_all_template_budgets() {
         let mut state = UiState::default();
@@ -8804,6 +9040,10 @@ mod tests {
         assert_eq!(resource_file_name("app/icons/confirm.bin"), "confirm.bin");
         assert_eq!(png_file_name("confirm.bin"), "confirm.png");
         assert_eq!(png_file_name("icon"), "icon.png");
+        let name = resource_file_name(N67_ALARM);
+        assert_eq!(name, "alarm.rle");
+        assert_eq!(file_extension(&name).as_deref(), Some("rle"));
+        assert_eq!(png_file_name(&name), "alarm.png");
     }
 
     #[test]
@@ -8971,7 +9211,9 @@ mod tests {
                 destination: "app/".into(),
             },
         ];
-        state.replacements.insert("custom/other.bin".into(), vec![1]);
+        state
+            .replacements
+            .insert("custom/other.bin".into(), vec![1]);
         state
             .replacements
             .insert("app/common/icon/charging.bin".into(), vec![2, 3]);

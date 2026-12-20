@@ -5,6 +5,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use corona_core::firmware::{resource_path, resource_source};
 use corona_core::{app_icons, crpack, lvgl, project};
 use serde_json::{Value, json};
 
@@ -224,9 +225,7 @@ pub(super) fn run(args: Import) -> Result<Value> {
             .push(identity);
     }
 
-    // The ordered rules are retained, but the project builder only supports
-    // resource replacements, not arbitrary filesystem remaps. Never silently
-    // turn a /system rule into a guessed /resource binding.
+    // Only known firmware mounts and native icons can become editable bindings.
     for rule in &pack.mappings {
         if rule.source == app_icons::CANOPUS_SOURCE
             || rule.source.starts_with(app_icons::QUICKAPP_SOURCE_PREFIX)
@@ -252,16 +251,16 @@ pub(super) fn run(args: Import) -> Result<Value> {
                 .push(rule.source.clone());
             continue;
         }
-        if !rule.source.starts_with("/resource/") {
+        let Some(resource) = resource_path(&rule.source) else {
             return Err(Failure::new(
                 "nonportable_mapping",
                 format!(
-                    "mapping source {} is outside /resource/; this project format cannot preserve its semantics",
+                    "mapping source {} is outside known firmware resource mounts",
                     rule.source
                 ),
             ));
-        }
-        if rule.source != format!("/resource/{}", rule.destination) {
+        };
+        if resource != rule.destination {
             diagnostics.push(json!({
                 "code": "mapping_normalized",
                 "message": "Builds use firmware resource paths instead of the original archive rename; the original ordered rule is preserved in source/corona.json.",
@@ -275,7 +274,7 @@ pub(super) fn run(args: Import) -> Result<Value> {
             // A simultaneous ordinary firmware rule has separate resource-path
             // semantics, which this importer must not silently discard.
             if pack.mappings.iter().any(|rule| {
-                rule.source.starts_with("/resource/") && suffix(path, &rule.destination).is_some()
+                resource_path(&rule.source).is_some() && suffix(path, &rule.destination).is_some()
             }) {
                 return Err(Failure::new(
                     "ambiguous_mapping",
@@ -322,9 +321,16 @@ pub(super) fn run(args: Import) -> Result<Value> {
                 ),
             ));
         }
-        let resource = source
-            .strip_prefix("/resource/")
-            .expect("validated mapping source");
+        // A directory suffix can cross into a different mount. A rebuild must
+        // still address the same device file even if the archive path changes.
+        let resource = resource_path(&source)
+            .filter(|path| resource_source(path) == source.strip_prefix("S:").unwrap_or(&source))
+            .ok_or_else(|| {
+                Failure::new(
+                    "nonportable_mapping",
+                    format!("mapping source {source} cannot be preserved as a firmware binding"),
+                )
+            })?;
         crpack::validate_relative_path(resource)?;
         if firmware.index.file(resource).is_none() {
             return Err(Failure::new(

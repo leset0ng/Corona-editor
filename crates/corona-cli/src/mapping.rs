@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand};
-use corona_core::{app_icons, crpack, project, runtime};
+use corona_core::{app_icons, crpack, firmware, project, runtime};
 use serde_json::{Value, json};
 
 use super::{Failure, Result};
@@ -85,7 +85,7 @@ pub(super) fn run(command: MappingCommand) -> Result<Value> {
                 "runtimeMappingCount":target.runtime_mappings.len(),
                 "runtimeFileCount":target.runtime_files.len()}))
         }
-        MappingCommand::Add(args) => add(args, |_| Ok(())),
+        MappingCommand::Add(args) => add(args, None, |_| Ok(())),
         MappingCommand::Remove(args) => remove(args),
     }
 }
@@ -135,10 +135,12 @@ pub(super) fn calendar_background(
     input: Option<PathBuf>,
     destination: Option<String>,
     force: bool,
+    stock_template: Option<Vec<u8>>,
 ) -> Result<Value> {
     if input.is_none() {
         return remove(Remove { selection, source });
     }
+    let n67 = stock_template.is_some();
     add(
         Add {
             selection,
@@ -151,9 +153,19 @@ pub(super) fn calendar_background(
             allow_quantize: false,
             filter: None,
         },
+        stock_template,
         |bytes| {
             let info = app_icons::inspect_bin(bytes)?;
-            if (info.width, info.height) != (112, 112) {
+            if n67 {
+                if (info.width, info.height) != (96, 96)
+                    || info.format != corona_core::lvgl::ImageFormatKind::Lvgl8I8
+                {
+                    return Err(Failure::new(
+                        "calendar_background",
+                        "N67 calendar background must be 96x96 LVGL v8 I8",
+                    ));
+                }
+            } else if (info.width, info.height) != (112, 112) {
                 return Err(Failure::new(
                     "calendar_background",
                     "calendar background must be 112x112",
@@ -164,8 +176,23 @@ pub(super) fn calendar_background(
     )
 }
 
-fn add(args: Add, validate_encoded: impl FnOnce(&[u8]) -> Result<()>) -> Result<Value> {
-    crpack::validate_absolute_source(&args.source)?;
+fn mapping_source(mut source: String) -> Result<String> {
+    // LVGL drive names are not part of CRPack's absolute device paths.
+    if source.starts_with("S:/")
+        && let Some(path) = firmware::resource_path(&source)
+    {
+        source = firmware::resource_source(path);
+    }
+    crpack::validate_absolute_source(&source)?;
+    Ok(source)
+}
+
+fn add(
+    mut args: Add,
+    stock_template: Option<Vec<u8>>,
+    validate_encoded: impl FnOnce(&[u8]) -> Result<()>,
+) -> Result<Value> {
+    args.source = mapping_source(args.source)?;
     let (theme, mut target, config, mut protected) = load(&args.selection)?;
     let existing = target
         .runtime_mappings
@@ -272,6 +299,8 @@ fn add(args: Add, validate_encoded: impl FnOnce(&[u8]) -> Result<()>) -> Result<
         let template = if let Some(path) = &args.template {
             super::path_text(path)?;
             Some(project::read_limited(path, project::MAX_TEMPLATE_BYTES)?)
+        } else if png && stock_template.is_some() {
+            stock_template
         } else if png {
             inherited_template(
                 &theme,
@@ -463,8 +492,8 @@ fn inherited_template(
     Ok(bytes.filter(|bytes| app_icons::inspect_bin(bytes).is_ok()))
 }
 
-fn remove(args: Remove) -> Result<Value> {
-    crpack::validate_absolute_source(&args.source)?;
+fn remove(mut args: Remove) -> Result<Value> {
+    args.source = mapping_source(args.source)?;
     let (theme, mut target, config, protected) = load(&args.selection)?;
     let destination = if let Some(index) = target
         .runtime_mappings
@@ -561,7 +590,7 @@ fn protocol_preflight(theme: &project::ThemeProject, target: &project::Target) -
     let mut mappings: Vec<_> = firmware_files
         .keys()
         .map(|path| crpack::Mapping {
-            source: format!("/resource/{path}"),
+            source: firmware::resource_source(path),
             destination: path.clone(),
         })
         .collect();

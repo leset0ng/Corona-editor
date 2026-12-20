@@ -2,6 +2,7 @@
 use std::path::PathBuf;
 
 use clap::{Args, Subcommand};
+use corona_core::firmware::{resource_path, resource_source};
 use corona_core::{crpack, project};
 use serde_json::{Value, json};
 
@@ -14,6 +15,8 @@ mod render;
 
 const LAUNCHER: &str = "/resource/app/perpetual_calendar/launcher_icon.bin";
 const BACKGROUND: &str = "/resource/app/perpetual_calendar/calendar_background_icon.bin";
+const N67_LAUNCHER: &str = "/system/image/launcher/calendar_icon.bin";
+const SOURCES: [&str; 3] = [LAUNCHER, BACKGROUND, N67_LAUNCHER];
 
 #[derive(Subcommand)]
 pub(super) enum CalendarCommand {
@@ -23,9 +26,9 @@ pub(super) enum CalendarCommand {
     Set(Set),
     /// Remove the target override, restoring the theme calendar or device defaults.
     Reset(Selection),
-    /// Map a 112x112 PNG or LVGL BIN, or remove its exact mapping.
+    /// Map a calendar PNG or LVGL BIN (96x96 on N67, otherwise 112x112).
     Background(Background),
-    /// Render a self-contained 112x112 SVG using local fonts.
+    /// Render a self-contained calendar SVG using local fonts.
     Preview(Preview),
 }
 
@@ -128,7 +131,7 @@ fn summary(
         .runtime_mappings
         .iter()
         .filter(|rule| {
-            [LAUNCHER, BACKGROUND].iter().any(|source| {
+            SOURCES.iter().any(|source| {
                 rule.source == *source
                     || (rule.source.ends_with('/') && source.starts_with(&rule.source))
             })
@@ -248,34 +251,47 @@ fn firmware(
     )?)
 }
 
-fn stock_source(firmware: &project::LoadedFirmware) -> Option<&'static str> {
-    [LAUNCHER, BACKGROUND]
-        .into_iter()
-        .find(|source| firmware.index.file(&source["/resource/".len()..]).is_some())
+fn stock_path(
+    firmware: &project::LoadedFirmware,
+    sources: &[&'static str],
+) -> Option<&'static str> {
+    sources
+        .iter()
+        .filter_map(|source| resource_path(source))
+        .find(|path| firmware.index.file(path).is_some())
 }
 
 fn background(args: Background) -> Result<Value> {
     let theme = project::load_theme(&args.selection.theme)?;
     let target = project::load_target(&theme, &args.selection.target)?;
-    let source = match args.resource.as_deref() {
-        Some("launcher") => LAUNCHER,
-        Some("background") => BACKGROUND,
-        _ => match [LAUNCHER, BACKGROUND].into_iter().find(|source| {
-            target
-                .runtime_mappings
-                .iter()
-                .any(|rule| rule.source == *source)
-        }) {
-            Some(source) => source,
-            None => stock_source(&firmware(&theme, &args.selection.target, &target)?).ok_or_else(
-                || {
-                    Failure::new(
-                        "calendar_background",
-                        "no known calendar resource; specify --resource launcher or background",
-                    )
-                },
-            )?,
-        },
+    let candidates: &[&str] = match args.resource.as_deref() {
+        Some("launcher") => &[LAUNCHER, N67_LAUNCHER],
+        Some("background") => &[BACKGROUND],
+        _ => &SOURCES,
+    };
+    let existing = candidates.iter().copied().find(|source| {
+        target
+            .runtime_mappings
+            .iter()
+            .any(|rule| rule.source == *source)
+    });
+    let mut loaded = None;
+    let source = if let Some(source) = existing {
+        source.to_owned()
+    } else if args.resource.as_deref() == Some("background") {
+        BACKGROUND.to_owned()
+    } else {
+        let fw = loaded.insert(firmware(&theme, &args.selection.target, &target)?);
+        match stock_path(fw, candidates) {
+            Some(path) => resource_source(path),
+            None if args.resource.is_some() => LAUNCHER.to_owned(),
+            None => {
+                return Err(Failure::new(
+                    "calendar_background",
+                    "no known calendar resource; specify --resource launcher or background",
+                ));
+            }
+        }
     };
     if target
         .runtime_mappings
@@ -301,11 +317,30 @@ fn background(args: Background) -> Result<Value> {
     } else {
         None
     };
+    // A template-free runtime PNG would produce LVGL 9 ARGB8888. The N67
+    // calendar instead reads its 96px indexed LVGL 8 launcher resource.
+    let template = if source == N67_LAUNCHER && args.input.is_some() {
+        let fw = match loaded {
+            Some(fw) => fw,
+            None => firmware(&theme, &args.selection.target, &target)?,
+        };
+        let path = resource_path(N67_LAUNCHER).expect("N67 calendar path");
+        let bytes = fw.index.file_bytes(path)?.ok_or_else(|| {
+            Failure::new(
+                "calendar_background",
+                "N67 calendar template is missing from firmware",
+            )
+        })?;
+        Some(bytes.as_ref().clone())
+    } else {
+        None
+    };
     mapping::calendar_background(
         args.selection,
-        source.into(),
+        source,
         args.input,
         destination,
         args.force,
+        template,
     )
 }

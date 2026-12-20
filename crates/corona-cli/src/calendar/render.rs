@@ -3,7 +3,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use corona_core::crpack::{CalendarAlign, CalendarItem, UnpackedCrpack};
 use serde_json::{Value, json};
 
-use super::{BACKGROUND, Failure, LAUNCHER, Preview, Result, project};
+use super::{Failure, Preview, Result, SOURCES, project};
 use crate::preview::{decode_bounded, png};
 
 struct Date {
@@ -63,22 +63,29 @@ impl Date {
     }
 }
 
-fn bitmap(svg: &mut String, bytes: &[u8], align: CalendarAlign, x: i32, y: i32) -> Result<()> {
+fn bitmap(
+    svg: &mut String,
+    side: i32,
+    bytes: &[u8],
+    align: CalendarAlign,
+    x: i32,
+    y: i32,
+) -> Result<()> {
     let (_, image) = decode_bounded(bytes)?;
     let (w, h) = (image.width() as i32, image.height() as i32);
     let left = x + match align {
         CalendarAlign::TopLeft => 0,
-        CalendarAlign::TopRight => 112 - w,
-        _ => (112 - w) / 2,
+        CalendarAlign::TopRight => side - w,
+        _ => (side - w) / 2,
     };
     let top = y + if align == CalendarAlign::Center {
-        (112 - h) / 2
+        (side - h) / 2
     } else {
         0
     };
     // Clip before embedding so even a very large frame produces a small SVG.
-    let width = (left + w).min(112) - left.max(0);
-    let height = (top + h).min(112) - top.max(0);
+    let width = (left + w).min(side) - left.max(0);
+    let height = (top + h).min(side) - top.max(0);
     if width > 0 && height > 0 {
         let cropped = image::imageops::crop_imm(
             &image,
@@ -94,8 +101,8 @@ fn bitmap(svg: &mut String, bytes: &[u8], align: CalendarAlign, x: i32, y: i32) 
     Ok(())
 }
 
-fn mapped_background(pack: &UnpackedCrpack) -> Option<&[u8]> {
-    for source in [LAUNCHER, BACKGROUND] {
+fn mapped_background(pack: &UnpackedCrpack) -> Option<(&'static str, &[u8])> {
+    for source in SOURCES {
         // Exact exceptions win over directory rules regardless of declaration order.
         let best = pack
             .mappings
@@ -108,14 +115,14 @@ fn mapped_background(pack: &UnpackedCrpack) -> Option<&[u8]> {
         if let Some(rule) = best {
             let path = format!("{}{}", rule.destination, &source[rule.source.len()..]);
             if let Some(data) = pack.replacements.get(&path) {
-                return Some(data);
+                return Some((source, data));
             }
         }
     }
     None
 }
 
-fn draw_layers(svg: &mut String, pack: &UnpackedCrpack, date: Date) -> Result<()> {
+fn draw_layers(svg: &mut String, side: i32, pack: &UnpackedCrpack, date: Date) -> Result<()> {
     let calendar = pack.calendar.clone().unwrap_or_default();
     let weekday = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"][date.weekday];
     for (item, index, label, native_size, native_color, default_y) in [
@@ -162,7 +169,7 @@ fn draw_layers(svg: &mut String, pack: &UnpackedCrpack, date: Date) -> Result<()
                 ..
             }) => {
                 // The manifest parser checks frame counts and packaged paths.
-                bitmap(svg, &pack.replacements[&context[index]], align, x, y)?;
+                bitmap(svg, side, &pack.replacements[&context[index]], align, x, y)?;
             }
             Some(CalendarItem::Text {
                 x,
@@ -182,11 +189,11 @@ fn draw_layers(svg: &mut String, pack: &UnpackedCrpack, date: Date) -> Result<()
                     .replace('>', "&gt;");
                 let (left, anchor) = match align {
                     CalendarAlign::TopLeft => (x, "start"),
-                    CalendarAlign::TopRight => (112 + x, "end"),
-                    _ => (56 + x, "middle"),
+                    CalendarAlign::TopRight => (side + x, "end"),
+                    _ => (side / 2 + x, "middle"),
                 };
                 let (top, baseline) = if align == CalendarAlign::Center {
-                    (56 + y, "central")
+                    (side / 2 + y, "central")
                 } else {
                     (y, "text-before-edge")
                 };
@@ -233,16 +240,12 @@ pub(super) fn preview(args: Preview) -> Result<Value> {
     crate::preflight(output, args.force, &protected)?;
     let pack =
         corona_core::crpack::validate_crpack(&super::prepare(&theme, &selection.target, &target)?)?;
-    let mut svg = String::from(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="112" height="112" viewBox="0 0 112 112" overflow="hidden" font-family="sans-serif">"#,
-    );
-    let background = if let Some(bytes) = mapped_background(&pack) {
-        bitmap(&mut svg, bytes, CalendarAlign::TopLeft, 0, 0)?;
-        "pack"
+    let stock;
+    let (background, source, image) = if let Some((source, bytes)) = mapped_background(&pack) {
+        ("pack", source, Some(bytes))
     } else {
         let firmware = super::firmware(&theme, &selection.target, &target)?;
-        if let Some(source) = super::stock_source(&firmware) {
-            let path = &source["/resource/".len()..];
+        if let Some(path) = super::stock_path(&firmware, &SOURCES) {
             let file = firmware
                 .index
                 .file(path)
@@ -252,17 +255,27 @@ pub(super) fn preview(args: Preview) -> Result<Value> {
                 file.image.is_some(),
                 crate::ExtractFormat::Png,
             )?;
-            let bytes = firmware
+            stock = firmware
                 .index
                 .file_bytes(path)?
                 .expect("indexed calendar resource");
-            bitmap(&mut svg, &bytes, CalendarAlign::TopLeft, 0, 0)?;
-            "firmware"
+            ("firmware", path, Some(stock.as_slice()))
         } else {
-            "transparent"
+            ("transparent", "", None)
         }
     };
-    draw_layers(&mut svg, &pack, date)?;
+    let side = if source.trim_start_matches('/') == super::N67_LAUNCHER.trim_start_matches('/') {
+        96
+    } else {
+        112
+    };
+    let mut svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{side}" height="{side}" viewBox="0 0 {side} {side}" overflow="hidden" font-family="sans-serif">"#
+    );
+    if let Some(bytes) = image {
+        bitmap(&mut svg, side, bytes, CalendarAlign::TopLeft, 0, 0)?;
+    }
+    draw_layers(&mut svg, side, &pack, date)?;
     svg.push_str("</svg>\n");
     if let Some(parent) = output.parent() {
         crate::make_dir(parent)?;
@@ -270,6 +283,6 @@ pub(super) fn preview(args: Preview) -> Result<Value> {
     crate::commit(crate::stage(output, svg.as_bytes())?, output, args.force)?;
     Ok(
         json!({"target": selection.target, "date": args.date, "output": output, "background": background,
-        "width": 112, "height": 112, "approximate": true}),
+        "width": side, "height": side, "approximate": true}),
     )
 }

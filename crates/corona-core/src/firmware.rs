@@ -8,6 +8,31 @@ use zip::{CompressionMethod, ZipArchive};
 
 use crate::lvgl::{self, I8Info};
 
+mod zz;
+
+const SYSTEM_IMAGE: &str = "system/image/";
+
+/// The N67 image tree is mounted directly under /system, outside /resource.
+pub fn resource_source(path: &str) -> String {
+    if path.starts_with(SYSTEM_IMAGE) {
+        format!("/{path}")
+    } else {
+        format!("/resource/{path}")
+    }
+}
+
+/// Convert a runtime source (including LVGL's S: drive) to a browser path.
+pub fn resource_path(source: &str) -> Option<&str> {
+    if let Some(path) = source.strip_prefix("/resource/") {
+        return Some(path);
+    }
+    let path = source
+        .strip_prefix("S:")
+        .unwrap_or(source)
+        .strip_prefix('/')?;
+    path.starts_with(SYSTEM_IMAGE).then_some(path)
+}
+
 const ROMFS_MAGIC: &[u8; 8] = b"-rom1fs-";
 const MAX_OUTER_ENTRIES: usize = 256;
 /// OTA members that hold a ROMFS image, with the path prefix their mount point
@@ -37,7 +62,7 @@ pub struct BrowserEntry {
 }
 
 enum FirmwareSource {
-    RawRomfs(Vec<u8>),
+    Resident(Vec<u8>),
     Archive {
         bytes: Vec<u8>,
         resource_index: usize,
@@ -55,11 +80,14 @@ pub struct FirmwareIndex {
 
 impl FirmwareIndex {
     pub fn from_firmware(input: Vec<u8>) -> Result<Self, String> {
+        if input.starts_with(b"`ZZ~") {
+            return zz::index(&input);
+        }
         if input.starts_with(ROMFS_MAGIC) {
             let resource_size = input.len() as u64;
             let (files, directories) = index_romfs(input.as_slice(), resource_size, "")?;
             return Ok(Self::from_parts(
-                FirmwareSource::RawRomfs(input),
+                FirmwareSource::Resident(input),
                 files,
                 directories,
             ));
@@ -139,7 +167,7 @@ impl FirmwareIndex {
         let resource_size = resource.len() as u64;
         let (files, directories) = index_romfs(resource.as_slice(), resource_size, "")?;
         Ok(Self::from_parts(
-            FirmwareSource::RawRomfs(resource),
+            FirmwareSource::Resident(resource),
             files,
             directories,
         ))
@@ -389,7 +417,7 @@ impl FirmwareSource {
             return Ok(());
         }
         match self {
-            Self::RawRomfs(resource) => {
+            Self::Resident(resource) => {
                 for file in files {
                     let end = file
                         .offset
@@ -441,7 +469,7 @@ impl FirmwareSource {
         }
 
         match self {
-            Self::RawRomfs(resource) => {
+            Self::Resident(resource) => {
                 for file in files {
                     let end = file
                         .offset
@@ -488,7 +516,7 @@ impl FirmwareSource {
         bytes.resize(size, 0);
 
         match self {
-            Self::RawRomfs(resource) => {
+            Self::Resident(resource) => {
                 let end = offset
                     .checked_add(size)
                     .ok_or_else(|| "selected resource range overflow".to_string())?;
@@ -863,6 +891,106 @@ mod tests {
         writer.finish().unwrap().into_inner()
     }
 
+    fn zz_fixture() -> Vec<u8> {
+        let mut group = b"EGMI".to_vec();
+        let image = synthetic_i8_image();
+        // Group and member IDs are from the N67 launcher directory.
+        for value in [
+            0xa34b7b72u32,
+            2,
+            0,
+            0x564d0b09,
+            40,
+            image.len() as u32,
+            0x3df2cabe,
+            40 + image.len() as u32,
+            4,
+        ] {
+            group.extend(value.to_le_bytes());
+        }
+        group.extend(image);
+        group.extend(b"anon");
+        let assets: [(&str, &[u8]); 3] = [
+            (
+                "/data/ota/app/vela_ap.bin",
+                b"S:/system/image/launcher/calendar_icon.bin\0",
+            ),
+            ("/system/image/launcher.res", &group),
+            ("/system/image/factory/icon.bin", b"blob"),
+        ];
+        let mut inner = vec![0; 80 + assets.len() * 128];
+        inner[..4].copy_from_slice(b"ZZZ~");
+        inner[70..72].copy_from_slice(&(assets.len() as u16).to_le_bytes());
+        for (i, (path, bytes)) in assets.into_iter().enumerate() {
+            let zip = zip_with_file(path.rsplit('/').next().unwrap(), bytes);
+            let mut archive = ZipArchive::new(Cursor::new(&zip)).unwrap();
+            let crc = archive.by_index(0).unwrap().crc32();
+            let offset = inner.len() as u32;
+            let record = &mut inner[80 + i * 128..][..128];
+            record[4..8].copy_from_slice(&offset.to_le_bytes());
+            record[8..12].copy_from_slice(&(zip.len() as u32).to_le_bytes());
+            record[12..12 + path.len()].copy_from_slice(path.as_bytes());
+            inner.extend(zip);
+            inner.extend(crc.to_le_bytes());
+        }
+        let mut ota = vec![0; 112];
+        ota[..4].copy_from_slice(b"`ZZ~");
+        ota[84..88].copy_from_slice(&112u32.to_le_bytes());
+        ota[88..92].copy_from_slice(&(inner.len() as u32).to_le_bytes());
+        ota.extend(inner);
+        ota
+    }
+
+    #[test]
+    fn zz_indexes_named_egmi_and_loose_images_with_device_paths() {
+        let index = FirmwareIndex::from_firmware(zz_fixture()).unwrap();
+        let path = "system/image/launcher/calendar_icon.bin";
+        assert_eq!(index.file_count(), 2);
+        assert_eq!(index.image_count(), 1);
+        assert_eq!(index.entries_in_dir("system/image/launcher")[0].path, path);
+        assert_eq!(
+            index.file_bytes(path).unwrap().unwrap().as_slice(),
+            synthetic_i8_image()
+        );
+        let loose = "system/image/factory/icon.bin";
+        assert_eq!(
+            index.file_bytes(loose).unwrap().unwrap().as_slice(),
+            b"blob"
+        );
+        assert_eq!(resource_path(&format!("S:/{path}")), Some(path));
+        assert_eq!(resource_source(path), format!("/{path}"));
+        assert_eq!(
+            resource_source("system/startup/a.bin"),
+            "/resource/system/startup/a.bin"
+        );
+        let paths = [path.to_string(), loose.to_string(), "app/test.bin".into()];
+        let rules = crate::crpack::firmware_mappings(paths.iter()).unwrap();
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0].source, "/resource/app/");
+        assert_eq!(rules[1].source, "/system/image/");
+        assert_eq!(rules[1].destination, "system/image/");
+    }
+
+    #[test]
+    fn zz_rejects_bad_bounds_unsafe_paths_and_damaged_payloads() {
+        let ota = zz_fixture();
+        for len in [4, 87, 90, 112, ota.len() - 1] {
+            assert!(FirmwareIndex::from_firmware(ota[..len].to_vec()).is_err());
+        }
+        for pos in [84, 88, 112 + 80 + 4, 112 + 80 + 8] {
+            let mut bad = ota.clone();
+            bad[pos..pos + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+            assert!(FirmwareIndex::from_firmware(bad).is_err());
+        }
+        let mut bad = ota.clone();
+        let path = 112 + 80 + 128 + 12;
+        bad[path..path + 4].copy_from_slice(b"/../");
+        assert!(FirmwareIndex::from_firmware(bad).is_err());
+        let mut bad = ota;
+        *bad.last_mut().unwrap() ^= 1;
+        assert!(FirmwareIndex::from_firmware(bad).is_err());
+    }
+
     #[test]
     fn imports_a_raw_romfs_and_lists_nested_files() {
         let image = synthetic_romfs();
@@ -968,6 +1096,7 @@ mod tests {
             return;
         };
         let firmware = std::fs::read(path).expect("read requested firmware test fixture");
+        let is_zz = firmware.starts_with(b"`ZZ~");
         let index = FirmwareIndex::from_firmware(firmware).expect("parse requested firmware");
         assert!(index.file_count() > 1_000);
         let images = index
@@ -980,24 +1109,30 @@ mod tests {
             index.file_count(),
             images
         );
-        assert_eq!(images, 4115);
+        let samples: &[(&str, &str)] = if is_zz {
+            assert!(images > 1_000);
+            &[
+                ("system/image/launcher/alarm.rle", "LVGL8 I8 RLE"),
+                ("system/image/launcher/calendar_icon.bin", "LVGL8 I8"),
+            ]
+        } else {
+            assert_eq!(images, 4115);
+            &[
+                ("app/common/icon/confirm.bin", "LVGL9 I8"),
+                ("app/watchface/rect_edit_box.bin", "LVGL9 I8 RLE"),
+                ("app/sports/setting/reminder_hrzone.bin", "LVGL9 A8"),
+                ("app/wxpay/widge_dark21_indexed_8.bin", "LVGL9 ARGB8888"),
+                ("app/wxpay/wxlogo.bin", "LVGL9 I4"),
+                ("app/sports/icon/anim/9/19.bin", "LVGL9 A4 RLE"),
+                ("app/find_phone/phone.bin", "LVGL9 A4"),
+                ("system/startup/miui.bin", "LVGL8 RGB565"),
+                ("app/sleep/sleep_big_remind.bin", "LVGL8 I8"),
+                ("app/stress/measure/Measuring9.jpg", "JPEG"),
+                ("app/easter_egg/spaceship.png", "PNG"),
+            ]
+        };
 
-        // Test bidirectional conversion on real samples from each format family!
-        let samples = [
-            ("app/common/icon/confirm.bin", "LVGL9 I8"),
-            ("app/watchface/rect_edit_box.bin", "LVGL9 I8 RLE"),
-            ("app/sports/setting/reminder_hrzone.bin", "LVGL9 A8"),
-            ("app/wxpay/widge_dark21_indexed_8.bin", "LVGL9 ARGB8888"),
-            ("app/wxpay/wxlogo.bin", "LVGL9 I4"),
-            ("app/sports/icon/anim/9/19.bin", "LVGL9 A4 RLE"),
-            ("app/find_phone/phone.bin", "LVGL9 A4"),
-            ("system/startup/miui.bin", "LVGL8 RGB565"),
-            ("app/sleep/sleep_big_remind.bin", "LVGL8 I8"),
-            ("app/stress/measure/Measuring9.jpg", "JPEG"),
-            ("app/easter_egg/spaceship.png", "PNG"),
-        ];
-
-        for (path, label) in samples {
+        for &(path, label) in samples {
             let file_bytes = index
                 .file_bytes(path)
                 .expect("read sample file")

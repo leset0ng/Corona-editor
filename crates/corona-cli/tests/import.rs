@@ -96,19 +96,24 @@ fn template(size: u16, cf: u8) -> Vec<u8> {
     bytes
 }
 
-/// Local, synthetic raw ROMFS; app/icons contains arbitrarily many image files.
+/// Synthetic raw ROMFS with all files under one directory.
 fn firmware(files: &BTreeMap<String, Vec<u8>>) -> Vec<u8> {
-    let mut bytes = vec![0; 96];
+    let mut bytes = vec![0; 32];
     bytes[..8].copy_from_slice(b"-rom1fs-");
     bytes[16..24].copy_from_slice(b"resource");
-    bytes[32..36].copy_from_slice(&1u32.to_be_bytes());
-    bytes[36..40].copy_from_slice(&64u32.to_be_bytes());
-    bytes[48..51].copy_from_slice(b"app");
-    bytes[64..68].copy_from_slice(&1u32.to_be_bytes());
-    bytes[68..72].copy_from_slice(&96u32.to_be_bytes());
-    bytes[80..85].copy_from_slice(b"icons");
+    let directory = files.keys().next().unwrap().rsplit_once('/').unwrap().0;
+    for part in directory.split('/') {
+        let start = bytes.len();
+        let next = start + (17 + part.len()).next_multiple_of(16);
+        bytes.resize(next, 0);
+        bytes[start + 3] = 1;
+        bytes[start + 4..start + 8].copy_from_slice(&(next as u32).to_be_bytes());
+        bytes[start + 16..start + 16 + part.len()].copy_from_slice(part.as_bytes());
+    }
     for (index, (path, contents)) in files.iter().enumerate() {
-        let name = path.strip_prefix("app/icons/").unwrap().as_bytes();
+        let (parent, name) = path.rsplit_once('/').unwrap();
+        assert_eq!(parent, directory);
+        let name = name.as_bytes();
         let start = bytes.len();
         let header = (16 + name.len() + 1).next_multiple_of(16);
         let end = (start + header + contents.len()).next_multiple_of(16);
@@ -427,6 +432,10 @@ fn missing_binding_and_nonportable_or_ambiguous_rules_fail_before_publication() 
         ),
         (
             json!([{"source": "/system/icons/test.bin", "destination": "app/icons/test.bin"}]),
+            "nonportable_mapping",
+        ),
+        (
+            json!([{"source": "/resource/system/image/", "destination": "app/icons/"}]),
             "nonportable_mapping",
         ),
         (
@@ -993,6 +1002,138 @@ fn rebuilt_pack(root: &Path) -> crpack::UnpackedCrpack {
     );
     crpack::parse_crpack(&fs::read(root.join(report["outputs"][0].as_str().unwrap())).unwrap())
         .unwrap()
+}
+
+const ALARM: &str = "system/image/launcher/alarm.rle";
+const CALENDAR: &str = "system/image/launcher/calendar_icon.bin";
+
+fn n67_fixture(source: &str, destination: &str) -> tempfile::TempDir {
+    // A 2x2 LVGL v8 I8 RLE template with a transparent palette and four indices.
+    let mut alarm = vec![10, 8, 64, 0, 0xe0, 0x21, 0xa5, 0x5a, 0x41, 0x40, 0, 0];
+    alarm.extend([127, 0].repeat(8));
+    alarm.extend([12, 0]);
+    let mut calendar = vec![0; 4 + 1024 + 96 * 96];
+    calendar[..4].copy_from_slice(&(10u32 | (96 << 10) | (96 << 21)).to_le_bytes());
+    let files = BTreeMap::from([(ALARM.into(), alarm.clone()), (CALENDAR.into(), calendar)]);
+    fixture(
+        &files,
+        &BTreeMap::from([(ALARM.into(), alarm)]),
+        &manifest(json!([{"source": source, "destination": destination}])),
+    )
+}
+
+fn target_command(root: &Path, args: &[&str], ok: bool) -> Value {
+    let mut arguments = args.to_vec();
+    arguments.extend(["--theme", "theme", "--target", "default", "--json"]);
+    result(run(root, &arguments), ok)
+}
+
+#[test]
+fn n67_directory_import_lists_extracts_and_verifies_edited_rle() {
+    let dir = n67_fixture("/system/image/", "system/image/");
+    let root = dir.path();
+    let report = import(root, "theme");
+    assert_eq!(report["resources"][0]["resource"], ALARM);
+    assert_eq!(report["resources"][0]["mode"], "png");
+    assert!(!report.to_string().contains("mapping_normalized"));
+    let listed = target_command(root, &["ls", "--images", "--search", "alarm"], true);
+    assert_eq!(listed["resources"][0]["path"], ALARM);
+    assert_eq!(listed["resources"][0]["source"], format!("/{ALARM}"));
+    let source = format!("S:/{ALARM}");
+    let extracted = target_command(
+        root,
+        &[
+            "extract",
+            "--resource",
+            &source,
+            "--as",
+            "png",
+            "--output",
+            "alarm.png",
+        ],
+        true,
+    );
+    assert_eq!(extracted["resource"], ALARM);
+    let target = root.join("theme/targets/default.json");
+    let mut config = read_json(&target);
+    assert_eq!(config["bindings"]["alarm"], ALARM);
+    config["overrides"] = json!({});
+    fs::write(target, config.to_string()).unwrap();
+    image::RgbaImage::from_fn(2, 2, |x, _| image::Rgba([1 + x as u8, 2, 3, 255]))
+        .save(root.join("theme/assets/alarm.png"))
+        .unwrap();
+    let pack = rebuilt_pack(root);
+    assert_eq!(pack.mappings[0].source, "/system/image/");
+    assert_eq!(pack.mappings[0].destination, "system/image/");
+    assert!(
+        lvgl::inspect_image(&pack.replacements[ALARM])
+            .unwrap()
+            .format
+            .is_rle()
+    );
+    let preview = target_command(root, &["preview", "--verify"], true);
+    assert_eq!(preview["targets"][0]["preview"]["verified"], true);
+}
+
+#[test]
+fn n67_exact_import_and_runtime_calendar_keep_device_sources() {
+    let dir = n67_fixture(&format!("/{ALARM}"), ALARM);
+    let root = dir.path();
+    import(root, "theme");
+    let command = |args: &[&str], ok| target_command(root, args, ok);
+    let preview = [
+        "calendar",
+        "preview",
+        "--date",
+        "2026-01-01",
+        "--output",
+        "calendar.svg",
+        "--force",
+    ];
+    assert_eq!(command(&preview, true)["background"], "firmware");
+    image::RgbaImage::new(112, 112)
+        .save(root.join("bg.png"))
+        .unwrap();
+    let background = command(&["calendar", "background", "--input", "bg.png"], true);
+    assert_eq!(background["source"], format!("/{CALENDAR}"));
+    assert_eq!(
+        command(&["calendar", "show"], true)["backgroundMappings"][0]["source"],
+        background["source"]
+    );
+    assert_eq!(command(&preview, true)["background"], "pack");
+    let pack = rebuilt_pack(root);
+    assert_eq!(pack.mappings[0].source, format!("/{ALARM}"));
+    assert_eq!(pack.mappings[0].destination, ALARM);
+    assert_eq!(pack.mappings[1].source, format!("/{CALENDAR}"));
+    let info = lvgl::inspect_image(&pack.replacements[&pack.mappings[1].destination]).unwrap();
+    assert_eq!(
+        (info.width, info.height, info.format),
+        (96, 96, lvgl::ImageFormatKind::Lvgl8I8)
+    );
+    assert_eq!(command(&preview, true)["width"], 96);
+    let conflict = command(
+        &[
+            "mapping",
+            "add",
+            "--source",
+            &format!("S:/{ALARM}"),
+            "--input",
+            "bg.png",
+        ],
+        false,
+    );
+    assert!(conflict.to_string().contains("duplicate mapping source"));
+    command(
+        &[
+            "calendar",
+            "background",
+            "--resource",
+            "launcher",
+            "--clear",
+        ],
+        true,
+    );
+    assert_eq!(command(&preview, true)["background"], "firmware");
 }
 
 #[test]

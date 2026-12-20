@@ -58,6 +58,8 @@ corona extract --theme my-icons --target band11-A \
 
 You can inspect/extract a firmware without a theme using `--firmware /path/to/firmware.bin` instead of `--theme ... --target ...`. `ls` returns recognized image dimensions, stride and format along with exact resource paths. Search is a case-sensitive substring match. `ls --offset 0 --limit 100` pages large inventories; JSON includes `total`, `offset`, and nullable `nextOffset`. The default remains an unpaginated list. Unsupported resources remain extractable with `--as raw` (the default).
 
+Use the relative `path` from `ls --json` for target bindings and its absolute `source` for runtime mappings. For example, N67 indexes `system/image/launcher/alarm.rle` and maps it to `/system/image/launcher/alarm.rle`. `extract --resource` also accepts the device source. For N67, `extract --resource` and `mapping add/remove --source` accept the LVGL spelling `S:/system/image/launcher/alarm.rle`.
+
 Repeat `--resource` for batch extraction. One resource retains the original output-file behavior; multiple resources interpret `--output` as a directory and preserve resource subdirectories (PNG filenames replace the original extension):
 
 ```bash
@@ -66,7 +68,7 @@ corona extract --theme my-icons --target band11-A \
   --as png --output ./references --json
 ```
 
-Batch extraction preflights every path/output and the aggregate 64 MiB input budget before reading resources. Converted outputs also share a 64 MiB budget. Resources are visited in physical ROMFS order, loading the firmware once and traversing a compressed resource stream once; staging precedes publication. Duplicate resources, colliding output aliases and file/directory conflicts are rejected.
+Batch extraction preflights every path/output and the aggregate 64 MiB input budget before reading resources. Converted outputs also share a 64 MiB budget. The CLI visits resources in physical order and stages all outputs before publication. It loads firmware once and traverses a compressed resource stream once. Duplicate resources, colliding output aliases and file/directory conflicts are rejected.
 
 Declare shared source assets in `theme.json`:
 
@@ -228,9 +230,9 @@ All five calendar commands accept `--theme` (default `.`) and `--json`. `show` r
 - `--context labels.json` reads a JSON string array with 12 months, 31 days or 7 weekdays, starting in January, on day 1 or on Monday. For example, use `["Mon","Tue","Wed","Thu","Fri","Sat","Sun"]` for English weekdays. An empty label hides that entry. An empty array restores automatic text.
 - `--type image --context frames.json` takes the same counts of archive-relative `.bin` paths already supplied by the project, including imported frames. The command does not copy local frame paths. Image layers retain their encoded dimensions.
 
-The background is a regular resource mapping. Use a 112×112 PNG or supported LVGL BIN. The CLI reuses an exact mapping or looks for `launcher_icon.bin` (Band 11) and `calendar_background_icon.bin` (P67) under `app/perpetual_calendar/`. Use `--resource launcher` or `--resource background` to explicitly select a path. Replacing an existing rule requires `--force`. Shared assets and directory mappings are protected.
+The background is a regular resource mapping. Use a 112×112 PNG or supported LVGL BIN. Band 9 Pro uses a 96×96 LVGL 8 I8 background. The CLI converts square PNGs using that firmware template. The CLI reuses an exact mapping or looks for `launcher_icon.bin` (Band 11) and `calendar_background_icon.bin` (P67) under `app/perpetual_calendar/`, or `system/image/launcher/calendar_icon.bin` (N67). Use `--resource launcher` or `--resource background` to explicitly select a path. Replacing an existing rule requires `--force`. Shared assets and directory mappings are protected.
 
-`preview` writes a self-contained 112×112 SVG. It selects frames from the supplied Gregorian date and layers the month, day and weekday over the mapped background, original firmware resource or transparency. It uses local fonts, approximate native attributes and Chinese weekday labels when no labels are supplied. Check the watch for exact typography and localization. Pass `--force` to overwrite a previous preview.
+`preview` writes a self-contained SVG at 96×96 for N67 and 112×112 otherwise. It selects frames from the supplied Gregorian date and layers the month, day and weekday over the mapped background, original firmware resource or transparency. It uses local fonts, approximate native attributes and Chinese weekday labels when no labels are supplied. Check the watch for exact typography and localization. Pass `--force` to overwrite a previous preview.
 
 ```bash
 # Restore theme or device layers, keeping the background.
@@ -289,7 +291,7 @@ corona import recircle.crpack --into ./recircle \
 - Metadata and the original archive/manifest bytes are preserved in `source/original.crpack` and `source/corona.json`; the backup archive remains byte-for-byte unchanged, even when its manifest uses the legacy filename. Original resource bytes are in `source/raw/`. `source/import.json` records mappings, diagnostics and unbound files.
 - **Default import preserves** every archive file as a raw `runtimeFiles` asset, original ordered `runtimeMappings`, and original `runtimeQuickappIcons` destinations/declarations. Arbitrary absolute runtime sources and sources absent from firmware are accepted. Aliases, directory rules with exact exceptions, native/ordinary shared destinations and unmapped files remain intact. Filename renames are not normalized, and no source paths are guessed.
 - Raw imported bytes are unchanged on rebuild, including files with no rule. Use `mapping add --force --source ... --input edited.png` to replace an exact-file rule with editable PNG artwork; a supported original BIN provides the default template. Existing imported Canopus/QuickApp sources, including `runtimeQuickappIcons` declarations, can be edited this way without changing their declaration form. `icon set` refuses to create a duplicate shared declaration for a target-owned imported icon and reports the owning targets. Shared destinations cannot be overwritten implicitly; use `--destination` with a fresh archive filename to update only the selected source while retaining other aliases.
-- `--normalize-firmware` explicitly selects the legacy workflow: ordinary `/resource/` rules are resolved into real firmware bindings, supported images become shared PNGs, and the original target has raw overrides preserving mapped bytes. Remove an override to use its edited PNG. This mode rejects missing firmware sources, ambiguous rules, non-resource custom sources and native/ordinary destination overlaps rather than silently changing their semantics; destinations are normalized and unmapped files are omitted from builds.
+- `--normalize-firmware` resolves `/resource/` and N67 `/system/image/` rules into firmware bindings. Supported images become shared PNGs, and the original target has raw overrides preserving mapped bytes. Remove an override to use its edited PNG. This mode rejects missing firmware sources, ambiguous rules, non-resource custom sources and native/ordinary destination overlaps rather than silently changing their semantics; destinations are normalized and unmapped files are omitted from builds.
 - Rebuilds preserve file bytes, ordinary mapping order and application declarations in default mode, not the ZIP container/compression, arbitrary unknown manifest fields or the full original advisory target list. Original evidence remains in `source/`.
 
 ## Read-only adaptation planning

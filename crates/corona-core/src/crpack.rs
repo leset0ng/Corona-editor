@@ -596,8 +596,15 @@ pub fn validate_crpack(bytes: &[u8]) -> Result<UnpackedCrpack, String> {
         let mapping = value
             .as_object()
             .ok_or_else(|| format!("mappings[{index}] must be an object"))?;
+        let source = required_string(mapping, "source")?;
+        // LVGL's S: drive and the absolute N67 path refer to the same file.
+        // Canonicalize before duplicate detection and path validation.
+        let source = source
+            .strip_prefix("S:")
+            .filter(|s| s.starts_with("/system/image/"))
+            .unwrap_or(source);
         mappings.push(Mapping {
-            source: required_string(mapping, "source")?.to_string(),
+            source: source.to_string(),
             destination: required_string(mapping, "destination")?.to_string(),
         });
     }
@@ -730,6 +737,7 @@ pub fn firmware_mappings<'a>(
     let mut groups = BTreeMap::<String, bool>::new();
     for path in paths {
         let group = match path.split_once('/') {
+            Some(("system", rest)) if rest.starts_with("image/") => "system/image/".to_string(),
             Some((top_level, _)) => format!("{top_level}/"),
             None => path.clone(),
         };
@@ -747,7 +755,7 @@ pub fn firmware_mappings<'a>(
     Ok(groups
         .into_keys()
         .map(|destination| {
-            let source = format!("/resource/{destination}");
+            let source = crate::firmware::resource_source(&destination);
             Mapping {
                 source,
                 destination,
@@ -1539,6 +1547,24 @@ mod tests {
             }
         }
         writer.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn n67_drive_sources_are_validated_as_absolute_device_paths() {
+        let mut value = manifest();
+        let assets = [("icon.bin", &b"icon"[..])];
+        value["mappings"][0]["source"] = json!("S:/system/image/launcher/alarm.rle");
+        let pack = parse_crpack(&archive_with(&value, &assets)).unwrap();
+        assert_eq!(pack.mappings[0].source, "/system/image/launcher/alarm.rle");
+        value["mappings"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"source":"/system/image/launcher/alarm.rle","destination":"icon.bin"}));
+        assert!(parse_crpack(&archive_with(&value, &assets)).is_err());
+        for invalid in ["S:/system/image/../alarm.rle", "S:/data/icon.bin"] {
+            value["mappings"] = json!([{"source":invalid,"destination":"icon.bin"}]);
+            assert!(parse_crpack(&archive_with(&value, &assets)).is_err());
+        }
     }
 
     #[test]
