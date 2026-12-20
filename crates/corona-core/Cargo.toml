@@ -1,6 +1,6 @@
 [package]
 name = "corona-core"
-version = "0.2.7"
+version = "0.2.8"
 edition = "2024"
 rust-version = "1.88"
 description = "Firmware resource inspection, image conversion and CRPack building for Corona"
